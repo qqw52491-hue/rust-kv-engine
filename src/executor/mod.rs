@@ -5,7 +5,8 @@ use crate::{
     context::ConnectionContent,
     core_time::get_cached_time_ms,
     db::{Db, LockedDb},
-    error::{Frame, KvError},
+    error::{Command, Frame, KvError},
+    lua::lua_work::CURRENT_ENV,
 };
 use std::sync::Arc;
 
@@ -68,7 +69,7 @@ pub mod zset;
 pub enum CommandContext {
     Normal {
         db: Db,
-        connect_content: ConnectionContent,
+        connect_content: Arc<ConnectionContent>,
     },
     Lua {
         lua_sessions: Arc<tokio::sync::Mutex<std::collections::HashMap<usize, LockedDb>>>,
@@ -79,29 +80,34 @@ pub enum CommandContext {
 }
 
 impl CommandContext {
-    /// 触发 AOF 日志发送。调用方需自行确保在写锁的作用域 `{ ... }` 内调用该方法。
-    pub async fn send_aof(&self, cmd: &crate::error::Command) {
-        if let CommandContext::Normal {
-            connect_content, ..
-        } = self
+    /// 记录已经生效的写入。需要保持写入顺序时，调用方应在释放写锁前调用。
+    pub async fn send_aof(&self, cmd: Command) {
+        let connect_content = match self {
+            Self::Normal { connect_content, .. } => connect_content,
+            Self::Lua { .. } => {
+                CURRENT_ENV.with_borrow_mut(|current| {
+                    let env = current.as_mut().expect("Lua 命令需要执行环境");
+                    env.lua_aof_buffer.push(cmd);
+                });
+                return;
+            }
+            Self::Recovery { .. } => return,
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+        if let Err(e) = cmd
+            .encode_aof_command(crate::aof_encoder::AofContent {
+                aof_tx: &tx,
+                shutdown_tx: &connect_content.shutdown_tx,
+            })
+            .await
         {
-            let (tx, mut rx) = tokio::sync::mpsc::channel(10);
-            let aof_tx_real = &connect_content.aof_tx;
+            eprintln!("AOF Append Failed: {}", e);
+        }
 
-            if let Err(e) = cmd
-                .encode_aof_command(crate::aof_encoder::AofContent {
-                    aof_tx: &tx,
-                    shutdown_tx: &connect_content.shutdown_tx,
-                })
-                .await
-            {
-                eprintln!("AOF Append Failed: {}", e);
-            }
-
-            while let Ok(msg) = rx.try_recv() {
-                let _ = aof_tx_real.send(msg.clone()).await;
-                crate::replication::master::broadcast_bytes_to_slaves(msg);
-            }
+        while let Ok(msg) = rx.try_recv() {
+            let _ = connect_content.aof_tx.send(msg.clone()).await;
+            crate::replication::master::broadcast_bytes_to_slaves(msg);
         }
     }
 }

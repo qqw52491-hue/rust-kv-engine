@@ -2,7 +2,7 @@ use flume::Receiver;
 use mlua::Lua;
 use tokio::{sync::mpsc::Sender, task_local};
 
-use crate::lua::lua_work::{LuaRouter, LuaTask};
+use crate::lua::lua_work::LuaRouter;
 
 // 定义我们想为每个任务独立存储的状态
 #[derive(Clone, Debug)]
@@ -11,7 +11,6 @@ pub struct ConnectionState {
     pub client_address: Option<String>,
 }
 // 定义我们想为每个任务独立存储的状态
-#[derive(Clone)]
 pub struct ConnectionContent {
     pub aof_tx: Sender<Vec<u8>>,
     pub shutdown_tx: tokio::sync::broadcast::Sender<()>,

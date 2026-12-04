@@ -2,6 +2,8 @@ use mlua::prelude::*;
 use std::{cell::RefCell, collections::HashMap, sync::Arc, thread};
 use tokio::sync::{Mutex, mpsc, oneshot};
 
+use super::script_cache::ScriptCache;
+
 use crate::{
     context::{CONN_STATE, ConnectionContent, ConnectionState},
     db::{Db, LockedDb},
@@ -23,14 +25,13 @@ pub struct CurrentRequestEnv {
     pub ctx: CommandContext,                            // 你的环境
     pub sessions: Arc<Mutex<HashMap<usize, LockedDb>>>, // 你的锁 (直接用 HashMap，不需要 Arc Mutex)
     pub command: EvalCommand,
-    pub lua_aof_buffer: Vec<crate::error::Command>, // 【新增】存放执行成功的命令，用于 AOF 效果同步
+    pub lua_aof_buffer: Vec<crate::error::Command>, // 脚本中的实际写入，提交时一并写入 AOF
 }
 
 thread_local! {
     pub static CURRENT_ENV: RefCell<Option<CurrentRequestEnv>> = RefCell::new(None);
 }
 
-#[derive(Clone)]
 pub struct LuaRouter {
     // 存放所有工人的通道
     pub senders: Vec<mpsc::Sender<LuaTask>>,
@@ -86,12 +87,13 @@ pub fn start_multi_lua_actor(worker_num: usize, queue_size: usize) -> LuaRouter 
             local.block_on(&rt, async move {
                 //生成lua 初始化内部内容 开始绑定
                 let lua = general_lua().await.unwrap();
+                let mut scripts = ScriptCache::new(&lua);
                 while let Some(task) = rx.recv().await {
                     let sender = task.resp;
                     let result = CONN_STATE
                         .scope(task.connect_state, async {
                             init_lua_pre(&lua, &task.command, task.ctx).await;
-                            EvalCommand::lua_vm_redis_call(&(task.command), &lua).await
+                            task.command.lua_vm_redis_call(&mut scripts).await
                         })
                         .await;
                     let _ = sender.send(result);

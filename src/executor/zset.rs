@@ -47,7 +47,7 @@ impl Executor for ZAddCommand {
                 );
             }
         }
-        ctx.send_aof(&crate::error::Command::ZAdd(self.clone()))
+        ctx.send_aof(crate::error::Command::ZAdd(self.clone()))
             .await;
         Ok(Frame::Integer(added))
     }
@@ -160,7 +160,7 @@ impl Executor for ZRemCommand {
         }
 
         if removed > 0 {
-            ctx.send_aof(&crate::error::Command::ZRem(self.clone()))
+            ctx.send_aof(crate::error::Command::ZRem(self.clone()))
                 .await;
         }
         Ok(Frame::Integer(removed))

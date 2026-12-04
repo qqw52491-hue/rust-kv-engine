@@ -12,9 +12,9 @@ pub mod zset;
 /// 尝试从一个 Frame 中提取出 Bulk String 并转换为 String
 pub fn extract_bulk_string(frame: Option<Frame>) -> Result<String, KvError> {
     match frame {
-        Some(Frame::Bulk(bytes)) => Ok(String::from_utf8(bytes.to_vec())
-            .map_err(|e| KvError::ProtocolError(e.to_string()))?
-            .to_string()),
+        Some(Frame::Bulk(bytes)) => {
+            String::from_utf8(bytes.into()).map_err(|e| KvError::ProtocolError(e.to_string()))
+        }
         _ => Err(KvError::ProtocolError("期望参数是批量字符串".into())),
     }
 }

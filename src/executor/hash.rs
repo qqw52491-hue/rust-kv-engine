@@ -51,7 +51,7 @@ impl Executor for HSetCommand {
             );
 
             // 就在锁将要释放前发送 AOF
-            ctx.send_aof(&crate::error::Command::HSet(self.clone()))
+            ctx.send_aof(crate::error::Command::HSet(self.clone()))
                 .await;
 
             added_count
@@ -126,7 +126,7 @@ impl Executor for HDelCommand {
                 map.delete(&self.key);
             }
 
-            ctx.send_aof(&crate::error::Command::HDel(self.clone()))
+            ctx.send_aof(crate::error::Command::HDel(self.clone()))
                 .await;
             removed_count
         };

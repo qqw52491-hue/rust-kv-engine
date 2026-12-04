@@ -1,9 +1,15 @@
+use std::sync::{Arc, OnceLock};
+
 use crate::Db;
-use crate::aof_encoder::AofContent;
 use crate::context::ConnectionContent;
-use crate::db::LockedDb;
-use crate::error::{Command, Frame, KvError, LockSpec};
+use crate::error::{Command, Frame, KvError};
 use crate::executor::{CommandContext, Executor};
+
+static COMMANDS_TOTAL: OnceLock<metrics::Counter> = OnceLock::new();
+
+pub fn init_command_metrics() {
+    COMMANDS_TOTAL.get_or_init(|| metrics::counter!("kv_commands_total"));
+}
 
 // 假定：Command: Clone
 pub async fn execute_command(command: Command, db: &Db) -> Result<Frame, KvError> {
@@ -21,8 +27,11 @@ macro_rules! delegate_execute {
 
 impl Executor for Command {
     async fn execute(&self, ctx: CommandContext) -> Result<Frame, KvError> {
-        // 全局 QPS 埋点：每处理一个命令，计数器 +1
-        metrics::counter!("kv_commands_total").increment(1);
+        if let Some(counter) = COMMANDS_TOTAL.get() {
+            counter.increment(1);
+        } else {
+            metrics::counter!("kv_commands_total").increment(1);
+        }
 
         delegate_execute!(
             self,
@@ -65,11 +74,11 @@ impl Executor for Vec<Command> {
 pub async fn execute_command_normal(
     command: Command,
     db: &Db,
-    connect_content: ConnectionContent,
+    connect_content: &Arc<ConnectionContent>,
 ) -> Result<Frame, KvError> {
     let ctx = CommandContext::Normal {
         db: db.clone(),
-        connect_content: connect_content.clone(),
+        connect_content: Arc::clone(connect_content),
     };
 
     let frame: Frame = command.execute(ctx).await?;
@@ -85,7 +94,12 @@ impl Frame {
             Frame::Integer(i) => format!(":{}\r\n", i).into_bytes(),
             Frame::Null => b"$-1\r\n".to_vec(),
             Frame::Bulk(bytes) => {
-                let mut buf = format!("${}\r\n", bytes.len()).into_bytes();
+                let mut length_buffer = itoa::Buffer::new();
+                let length = length_buffer.format(bytes.len());
+                let mut buf = Vec::with_capacity(5 + length.len() + bytes.len());
+                buf.push(b'$');
+                buf.extend_from_slice(length.as_bytes());
+                buf.extend_from_slice(b"\r\n");
                 buf.extend_from_slice(bytes);
                 buf.extend_from_slice(b"\r\n");
                 buf

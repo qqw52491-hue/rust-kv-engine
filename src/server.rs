@@ -5,6 +5,7 @@ use crate::db::Db;
 use crate::error::{Command, Frame};
 use bytes::{Buf, BytesMut};
 use std::error::Error;
+use std::sync::Arc;
 use std::io::IoSlice;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -19,8 +20,8 @@ enum ConnectionEvent {
 // 处理单个客户端连接的函数
 pub async fn handle_connection(
     mut socket: TcpStream,
-    mut db: Db,
-    mut connection_content: ConnectionContent,
+    db: Db,
+    connection_content: Arc<ConnectionContent>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // 禁用 Nagle 算法，避免在高并发 Pipelining 时出现延迟 ACK 导致的死锁/性能急剧下降
     let _ = socket.set_nodelay(true);
@@ -67,11 +68,11 @@ pub async fn handle_connection(
                         // 这是一个从节点 (Slave) 发起的复制握手，移交套接字给 Replication Hub 负责推流
                         return crate::replication::handle_slave_psync(
                             socket,
-                            connection_content.shutdown_tx,
+                            connection_content.shutdown_tx.clone(),
                         )
                         .await;
                     }
-                    match explain_execute_command(&mut buf, &mut db, &mut connection_content).await
+                    match explain_execute_command(&mut buf, &db, &connection_content).await
                     {
                         Ok(result) => {
                             if result.len() == 1 {
@@ -113,8 +114,8 @@ pub async fn handle_connection(
 
 async fn explain_execute_command(
     buf: &mut BytesMut,
-    db: &mut Db,
-    command_content: &mut ConnectionContent,
+    db: &Db,
+    command_content: &Arc<ConnectionContent>,
 ) -> Result<Vec<Vec<u8>>, Box<dyn Error + Send + Sync>> {
     let mut vec_result: Vec<Vec<u8>> = Vec::new();
     let mut vec: &[u8] = buf.as_ref();
@@ -139,8 +140,7 @@ async fn explain_execute_command(
         match parse_frame(vec) {
             Ok(Some((frame, size))) => match Command::try_from(frame) {
                 Ok(command) => {
-                    let result: Frame =
-                        execute_command_normal(command, db, command_content.clone()).await?;
+                    let result = execute_command_normal(command, db, command_content).await?;
                     vec_result.push(result.serialize());
                     vec = &vec[size..];
                     total_size += size;

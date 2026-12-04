@@ -20,6 +20,7 @@ mod shutdown;
 use crate::config::CONFIG;
 use crate::context::{CONN_STATE, ConnectionContent, ConnectionState};
 use crate::core_aof::{AofMessage, aof_writer_task, explain_execute_aofcommand};
+use crate::core_execute::init_command_metrics;
 use crate::core_time::start_time_caching_task;
 use crate::db::Db;
 use crate::lua::lua_vm::init_lua_vm;
@@ -45,6 +46,7 @@ pub async fn run() {
         .with_http_listener(([0, 0, 0, 0], 9091))
         .install()
         .expect("Failed to install Prometheus recorder");
+    init_command_metrics();
     println!("监控模块启动，Prometheus 指标接口: http://0.0.0.0:9091/metrics");
 
     // 启动一个后台任务，专门负责大屏里的“内存图表”
@@ -74,9 +76,6 @@ pub async fn run() {
     //初始化并且直接获取sender
     let lua_sender = start_multi_lua_actor(CONFIG.lua_worker_count, CONFIG.lua_queue_depth);
 
-    // 启动专门的 AOF 写入后台任务
-    let aof_task = tokio::spawn(aof_writer_task(rx, &CONFIG.aof_file_path));
-
     tracing_subscriber::fmt::init();
     // 1. 绑定监听地址
     let listener = TcpListener::bind(&CONFIG.server_addr).await.unwrap();
@@ -102,6 +101,8 @@ pub async fn run() {
             }
         })
         .await;
+    // 恢复及文件尾修复完成后，才允许追加新的 AOF 记录。
+    let aof_task = tokio::spawn(aof_writer_task(rx, &CONFIG.aof_file_path));
     //开始时间获取任务
     let time_task = tokio::spawn(start_time_caching_task(infra_shutdown_tx.clone()));
     /*
@@ -132,19 +133,18 @@ pub async fn run() {
     // 启动分布式集群的“造反炸弹”心跳倒计时，维护 Raft 选举机制
     crate::replication::election::start_election_loop();
 
-    let connect_shutdown = app_shutdown_tx.clone();
+    let connection_content = Arc::new(ConnectionContent {
+        aof_tx,
+        shutdown_tx: app_shutdown_tx.clone(),
+        lua_sender,
+        receivce_lua: lua_vm_receiver,
+    });
     //包含任务队列
     let connect_task = tokio::spawn(async move {
         let connect_task_vec: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Vec::new().into());
         // 2. 接受连接循环
         loop {
-            let connect_content = ConnectionContent {
-                aof_tx: aof_tx.clone(),
-                shutdown_tx: connect_shutdown.clone(),
-                lua_sender: lua_sender.clone(),
-                receivce_lua: lua_vm_receiver.clone(),
-            };
-            let mut receiver = connect_content.shutdown_tx.subscribe();
+            let mut receiver = connection_content.shutdown_tx.subscribe();
             // 等待一个新的客户端连接
             // 并不是包裹了一层 所以整体代码侵入行为降低
             // 现在整体等待被包裹成两个了
@@ -166,6 +166,7 @@ pub async fn run() {
             // let (socket, _) = listener.accept().await;
             //tracing::info!("接收到新连接");
             let db = db.clone();
+            let connect_content = Arc::clone(&connection_content);
 
             let initial_state = ConnectionState {
                 selected_db: 0, // 默认连接到 1 号数据库

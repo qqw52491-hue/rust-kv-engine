@@ -23,9 +23,13 @@ impl TryFrom<Frame> for Command {
         let mut iter: std::vec::IntoIter<Frame> = frames.into_iter();
         match iter.next() {
             Some(Frame::Bulk(start_str)) => {
-                let command_name = String::from_utf8(start_str.to_vec())
-                    .map_err(|_| ProtocolError("zhuan huan yi chang ".into()))?
-                    .to_uppercase();
+                let mut command_name = String::from_utf8(start_str.into())
+                    .map_err(|_| ProtocolError("zhuan huan yi chang ".into()))?;
+                if command_name.is_ascii() {
+                    command_name.make_ascii_uppercase();
+                } else {
+                    command_name = command_name.to_uppercase();
+                }
                 match command_name.as_str() {
                     "GET" => {
                         if length != 2 {

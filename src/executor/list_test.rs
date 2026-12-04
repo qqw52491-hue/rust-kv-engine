@@ -22,12 +22,12 @@ mod tests {
 
         CommandContext::Normal {
             db,
-            connect_content: ConnectionContent {
+            connect_content: Arc::new(ConnectionContent {
                 aof_tx,
                 shutdown_tx,
                 lua_sender,
                 receivce_lua,
-            },
+            }),
         }
     }
 

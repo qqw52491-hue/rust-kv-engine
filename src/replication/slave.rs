@@ -1,5 +1,6 @@
 use bytes::{Buf, BytesMut};
 use std::error::Error;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -88,7 +89,7 @@ pub async fn start_slave_replication(
                     match Command::try_from(frame) {
                         Ok(cmd) => {
                             // 在 Slave 本地 DB 执行指令重放数据
-                            if let Err(e) = execute_command_normal(cmd, &db, dummy_conn_content.clone()).await {
+                            if let Err(e) = execute_command_normal(cmd, &db, &dummy_conn_content).await {
                                 error!("Slave 执行 Master 重放命令失败: {}", e);
                             }
                         }
@@ -107,14 +108,14 @@ pub async fn start_slave_replication(
 }
 
 /// 为 Slave 重放逻辑生成一个基础的 ConnectionContent 占位符
-fn create_dummy_connection_content(shutdown_tx: broadcast::Sender<()>) -> ConnectionContent {
+fn create_dummy_connection_content(shutdown_tx: broadcast::Sender<()>) -> Arc<ConnectionContent> {
     let (aof_tx, _) = tokio::sync::mpsc::channel(1);
     let (_lua_tx, lua_rx) = flume::unbounded();
     let lua_sender = crate::lua::lua_work::start_multi_lua_actor(1, 100);
-    ConnectionContent {
+    Arc::new(ConnectionContent {
         aof_tx,
         shutdown_tx,
         lua_sender,
         receivce_lua: lua_rx,
-    }
+    })
 }

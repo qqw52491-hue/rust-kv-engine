@@ -96,7 +96,8 @@ use crate::domain::MSetCommand;
 impl Parser for MSetCommand {
     fn parse(mut itor: IntoIter<Frame>, _command_name: String) -> Result<Command, KvError> {
         let mut keys_and_values = Vec::new();
-        while let Ok(key) = extract_bulk_string(itor.next()) {
+        while let Some(key_frame) = itor.next() {
+            let key = extract_bulk_string(Some(key_frame))?;
             if let Ok(value) = extract_bulk_bytes(itor.next()) {
                 keys_and_values.push((Arc::new(key), value));
             } else {

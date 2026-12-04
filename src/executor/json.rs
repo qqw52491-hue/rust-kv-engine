@@ -79,7 +79,7 @@ impl Executor for JsonSetCommand {
                 }
             }
 
-            ctx.send_aof(&crate::error::Command::JsonSet(self.clone()))
+            ctx.send_aof(crate::error::Command::JsonSet(self.clone()))
                 .await;
         }
 

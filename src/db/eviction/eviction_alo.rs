@@ -200,7 +200,8 @@ impl Storage {
                                 }
                             }
 
-                            // 主动让出 CPU 给其他任务
+                            // 先释放分片写锁，再让出 CPU，同分片的请求可以继续执行。
+                            drop(shard_operator);
                             tokio::task::yield_now().await;
 
                             if deleted_in_batch == 0 {

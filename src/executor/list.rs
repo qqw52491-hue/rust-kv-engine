@@ -88,7 +88,7 @@ impl Executor for LPushCommand {
 
         // AOF
         if pushed_count > 0 {
-            ctx.send_aof(&crate::error::Command::LPush(self.clone()))
+            ctx.send_aof(crate::error::Command::LPush(self.clone()))
                 .await;
         }
 
@@ -136,7 +136,7 @@ impl Executor for LPopCommand {
                     map.delete(&self.key);
                 }
 
-                ctx.send_aof(&crate::error::Command::LPop(self.clone()))
+                ctx.send_aof(crate::error::Command::LPop(self.clone()))
                     .await;
                 frame
             } else {
@@ -218,7 +218,7 @@ impl Executor for BLPopCommand {
 
         // If we popped a value, return it
         if let Some(frame_bytes) = frame_bytes_opt {
-            ctx.send_aof(&crate::error::Command::LPop(crate::error::LPopCommand {
+            ctx.send_aof(crate::error::Command::LPop(crate::error::LPopCommand {
                 key: self.key.clone(),
             }))
             .await;
@@ -238,7 +238,7 @@ impl Executor for BLPopCommand {
 
             match tokio::time::timeout(wait_duration, rx).await {
                 Ok(Ok(bytes)) => {
-                    ctx.send_aof(&crate::error::Command::LPop(crate::error::LPopCommand {
+                    ctx.send_aof(crate::error::Command::LPop(crate::error::LPopCommand {
                         key: self.key.clone(),
                     }))
                     .await;

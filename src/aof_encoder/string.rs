@@ -1,9 +1,9 @@
 use bytes::Bytes;
-use futures::SinkExt;
 
 use crate::{
-    aof_encoder::{AofContent, AofEncoder, exchange_absolute_time, parse_int_from_bytes},
-    error::{Command, Frame, MSetCommand, SetCommand},
+    aof_encoder::{AofContent, AofEncoder, parse_int_from_bytes},
+    error::{Expiration, Frame, MSetCommand, SetCommand},
+    executor::calculate_expiration_timestamp_ms,
 };
 
 impl AofEncoder for SetCommand {
@@ -17,29 +17,16 @@ impl AofEncoder for SetCommand {
             self.key.as_bytes(),
         )));
         frame_vec.push(crate::error::Frame::Bulk(Bytes::from(self.value.clone())));
-        if let Some(expire) = &self.expiration {
-            match expire {
-                crate::error::Expiration::EX(s) => {
-                    frame_vec.push(crate::error::Frame::Bulk(Bytes::from_static(b"EXAT")));
-                    let expire_bytes = exchange_absolute_time(s * 1000);
-                    frame_vec.push(crate::error::Frame::Bulk(expire_bytes));
+        if let Some(expiration) = &self.expiration {
+            let (option, timestamp): (&[u8], u64) = match expiration {
+                Expiration::EXAT(seconds) => (b"EXAT", *seconds),
+                Expiration::PXAT(ms) => (b"PXAT", *ms),
+                Expiration::EX(_) | Expiration::PX(_) => {
+                    (b"PXAT", calculate_expiration_timestamp_ms(expiration))
                 }
-                crate::error::Expiration::PX(ms) => {
-                    frame_vec.push(crate::error::Frame::Bulk(Bytes::from_static(b"PXAT")));
-                    let expire_bytes = exchange_absolute_time(ms.clone());
-                    frame_vec.push(crate::error::Frame::Bulk(expire_bytes));
-                }
-                crate::error::Expiration::EXAT(s) => {
-                    frame_vec.push(crate::error::Frame::Bulk(Bytes::from_static(b"EXAT")));
-                    let expire_bytes = parse_int_from_bytes(s.clone());
-                    frame_vec.push(crate::error::Frame::Bulk(expire_bytes));
-                }
-                crate::error::Expiration::PXAT(ms) => {
-                    frame_vec.push(crate::error::Frame::Bulk(Bytes::from_static(b"PXAT")));
-                    let expire_bytes = parse_int_from_bytes(ms.clone());
-                    frame_vec.push(crate::error::Frame::Bulk(expire_bytes));
-                }
-            }
+            };
+            frame_vec.push(Frame::Bulk(Bytes::from_static(option)));
+            frame_vec.push(Frame::Bulk(parse_int_from_bytes(timestamp)));
         }
         ctx.aof_tx
             .send(Frame::Array(frame_vec).serialize())
@@ -48,17 +35,21 @@ impl AofEncoder for SetCommand {
     }
 }
 
+impl MSetCommand {
+    pub(crate) fn aof_bytes(&self) -> Vec<u8> {
+        let mut frame_vec = vec![Frame::Bulk(Bytes::from_static(b"MSET"))];
+        for (key, val) in &self.keys_and_values {
+            frame_vec.push(Frame::Bulk(Bytes::copy_from_slice(key.as_bytes())));
+            frame_vec.push(Frame::Bulk(val.clone()));
+        }
+        Frame::Array(frame_vec).serialize()
+    }
+}
+
 impl AofEncoder for MSetCommand {
     async fn encode_aof<'a>(&self, ctx: AofContent<'a>) -> Result<(), String> {
-        let mut frame_vec = vec![crate::error::Frame::Bulk(Bytes::from_static(b"MSET"))];
-        for (key, val) in &self.keys_and_values {
-            frame_vec.push(crate::error::Frame::Bulk(Bytes::copy_from_slice(
-                key.as_bytes(),
-            )));
-            frame_vec.push(crate::error::Frame::Bulk(val.clone()));
-        }
         ctx.aof_tx
-            .send(Frame::Array(frame_vec).serialize())
+            .send(self.aof_bytes())
             .await
             .map_err(|e| format!("发送AOF消息失败: {}", e))
     }

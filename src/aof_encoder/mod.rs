@@ -3,7 +3,7 @@ use bytes::Bytes;
 use itoa::Buffer;
 use tokio::sync::mpsc::Sender;
 
-use crate::{core_time::get_cached_time_ms, error::Command};
+use crate::error::Command;
 
 mod hash;
 mod json;
@@ -109,10 +109,6 @@ impl AofEncoder for ExecCommand {
 pub struct AofContent<'a> {
     pub aof_tx: &'a Sender<Vec<u8>>,
     pub shutdown_tx: &'a tokio::sync::broadcast::Sender<()>,
-}
-
-pub fn exchange_absolute_time(expire_time: u64) -> Bytes {
-    parse_int_from_bytes(get_cached_time_ms() + expire_time)
 }
 
 //高效的int 转byte 方法

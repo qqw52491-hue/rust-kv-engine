@@ -7,6 +7,8 @@ use tokio::{
     sync::Mutex,
 };
 
+use super::script_cache::ScriptCache;
+
 use crate::{
     context::ConnectionState,
     db::{
@@ -28,11 +30,11 @@ impl EvalCommand {
     /*
     处理lua 的vm 的脚本执行方法
     */
-    pub async fn lua_vm_redis_call(&self, lua: &Lua) -> Result<Frame, KvError> {
-        let script = self.script.clone();
-
-        //预期执行
-        let result: Result<Frame, mlua::Error> = lua.load(script).eval_async::<Frame>().await;
+    pub(super) async fn lua_vm_redis_call(
+        &self,
+        scripts: &mut ScriptCache<'_>,
+    ) -> Result<Frame, KvError> {
+        let result = scripts.eval(&self.script).await;
         //在执行之后 session 肯定有了
         let sessions = CURRENT_ENV.with(|cell| {
             // 1. 获取写锁 (RefMut<Option<CurrentRequestEnv>>)
@@ -58,7 +60,7 @@ impl EvalCommand {
 
                 if !buffer.is_empty() {
                     let multi_group = crate::error::Command::MultiGroup(buffer);
-                    ctx.send_aof(&multi_group).await;
+                    ctx.send_aof(multi_group).await;
                 }
 
                 // 拿出所有 guard 保证跨分片原子性提交，防止可见性窗口
@@ -139,18 +141,9 @@ pub async fn general_lua() -> Result<Lua, KvError> {
                     let ctx = CommandContext::Lua {
                         lua_sessions: sessions.clone(),
                     };
-                    let frame = command.execute(ctx).await.map_err(|e| {
+                    command.execute(ctx).await.map_err(|e| {
                         mlua::Error::runtime(format!("lua 脚本内部命令执行失败: {:?}", e))
-                    })?;
-
-                    // 【追加】如果命令执行成功，把它塞进环境的 buffer 里
-                    CURRENT_ENV.with(|cell| {
-                        if let Some(env) = cell.borrow_mut().as_mut() {
-                            env.lua_aof_buffer.push(command);
-                        }
-                    });
-
-                    Ok(frame)
+                    })
                 }
             },
         )

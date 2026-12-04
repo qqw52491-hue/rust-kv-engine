@@ -116,137 +116,104 @@ pub async fn explain_execute_aofcommand(
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
+        .create(true)
+        .truncate(false)
         .open(path)?;
-    //单线程恢复可以很大
-    let mut file_data: Vec<u8> = vec![0; 1024 * 1024 * 512];
-    let mut exec_time;
-    let mut tail_file_length = 0;
-    //这个默认恢复从0 开始
-    //let mut conn_state = ConnectionState { selected_db: 0 ,client_address: None};
-    let mut transaction_buffer: Option<Vec<Command>> = None; // 【新增】事务缓冲，用于防撕裂
+    replay_aof(&mut file, db, 512 * 1024 * 1024).await
+}
 
-    // 【新增】进度条控制变量
-    let total_size = file.metadata()?.len() as f64;
-    let mut processed_size: f64 = 0.0;
-    let mut last_progress = 0;
-
-    if total_size > 0.0 {
-        println!(
-            "开始恢复 AOF 文件，总大小: {:.2} MB",
-            total_size / 1024.0 / 1024.0
-        );
+async fn replay_aof(
+    file: &mut std::fs::File,
+    db: &Db,
+    buffer_size: usize,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let total_size = file.metadata()?.len();
+    if total_size == 0 {
+        return Ok(());
     }
 
+    println!(
+        "开始恢复 AOF 文件，总大小 {:.2} MB",
+        total_size as f64 / 1024.0 / 1024.0
+    );
+
+    let mut file_data = vec![0; buffer_size];
+    let mut tail_length = 0;
+    let mut parsed_offset = 0_u64;
+    let mut committed_offset = 0_u64;
+    let mut transaction = None;
+    let mut last_progress = 0;
+
     loop {
-        if tail_file_length == file_data.len() {
-            return Err("严重错误：单条命令大小超过了 512MB 的物理缓冲上限！".into());
+        if tail_length == file_data.len() {
+            return Err(format!("单条 AOF 命令超过 {buffer_size} 字节的缓冲上限").into());
         }
-        let read_bytes = file.read(&mut file_data[tail_file_length..])?;
-        if read_bytes == 0 {
-            if tail_file_length > 0 {
-                println!(); // 进度条结束后换行
-                println!(
-                    "警告: AOF 文件尾部发现 {} 字节的不完整数据（可能是断电撕裂），已安全丢弃。",
-                    tail_file_length
-                );
-                // 【核心修复】物理截断文件尾部的脏数据，防止重启后新写入的 AOF 拼接在脏数据后面导致文件永久损坏
-                let current_len = file.metadata()?.len();
-                file.set_len(current_len - tail_file_length as u64)?;
-                println!("成功物理截断损坏的尾部数据，AOF 文件完整性已恢复。");
-            }
+
+        let bytes_read = file.read(&mut file_data[tail_length..])?;
+        if bytes_read == 0 {
             break;
         }
 
-        let size: usize = read_bytes + tail_file_length;
-        let mut tail_size: usize = 0;
-        let mut data: &[u8] = &file_data[0..size];
+        let size = tail_length + bytes_read;
+        let mut consumed = 0;
+        while consumed < size {
+            let Some((frame, frame_size)) = parse_frame(&file_data[consumed..size])? else {
+                break;
+            };
 
-        exec_time = 0;
-
-        loop {
-            if data.len() == 0 {
-                break; // 如果刚好把数据完整读完，应该 break 去外层继续读文件，而不是直接 return 结束
-            }
-            match parse_frame(data) {
-                Ok(frame) => match frame {
-                    //这个分支只有不可变
-                    Some((frame, frame_size)) => {
-                        // 重命名为 frame_size 避免遮蔽外层的 size
-                        match Command::try_from(frame) {
-                            Ok(cmd) => {
-                                match cmd {
-                                    Command::Multi(_) => {
-                                        transaction_buffer = Some(Vec::new());
-                                    }
-                                    Command::Exec(_) => {
-                                        if let Some(cmds) = transaction_buffer.take() {
-                                            for buffered_cmd in cmds {
-                                                execute_command(buffered_cmd, db).await?;
-                                            }
-                                        }
-                                    }
-                                    _ => {
-                                        if let Some(buffer) = &mut transaction_buffer {
-                                            buffer.push(cmd);
-                                        } else {
-                                            execute_command(cmd, db).await?;
-                                        }
-                                    }
-                                }
-                                data = &data[frame_size..];
-                                exec_time += 1;
-
-                                // 【新增】内层循环中每解析一条命令，累加真实进度，保证进度条平滑移动
-                                processed_size += frame_size as f64;
-                                if total_size > 0.0 {
-                                    let progress = (processed_size / total_size * 100.0) as usize;
-                                    if progress > last_progress {
-                                        last_progress = progress;
-                                        let bar_len = progress / 2;
-                                        print!(
-                                            "\rAOF 恢复进度: [{}{}] {}%",
-                                            "=".repeat(bar_len),
-                                            " ".repeat(50 - bar_len),
-                                            progress
-                                        );
-                                        io::stdout().flush().unwrap();
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                return Err(e.into());
-                            }
-                        };
-                        tail_size += frame_size; // 这里必须是累加，记录当前这批数据一共消耗了多少字节
-                    }
-                    //这个分支有可变的复制 但是并没有使用可变 但是直接使用了对象  对象 不可变 可变三者交叉使用
-                    //只要每个域都没有问题 就可以交叉使用 没有问题
-                    None => {
-                        file_data.copy_within(tail_size..size, 0);
-                        // 5. 将剩下的数据移动到缓冲区头部
-                        tail_file_length = size - tail_size;
-                        if exec_time == 0 {
-                            return Err("字符串文件过大 大于512M".into());
+            match Command::try_from(frame)? {
+                Command::Multi(_) => transaction = Some(Vec::new()),
+                Command::Exec(_) => {
+                    if let Some(commands) = transaction.take() {
+                        for command in commands {
+                            execute_command(command, db).await?;
                         }
-                        break;
                     }
-                },
-                Err(e) => {
-                    return Err(e.into());
+                }
+                command => {
+                    if let Some(commands) = &mut transaction {
+                        commands.push(command);
+                    } else {
+                        execute_command(command, db).await?;
+                    }
                 }
             }
+
+            consumed += frame_size;
+            parsed_offset += frame_size as u64;
+            // 事务只有在读到 EXEC 并完整回放后，才推进可保留的文件边界。
+            if transaction.is_none() {
+                committed_offset = parsed_offset;
+            }
+
+            let progress = (parsed_offset as f64 / total_size as f64 * 100.0) as usize;
+            let progress = progress.min(100);
+            if progress > last_progress {
+                last_progress = progress;
+                let bar_len = progress / 2;
+                print!(
+                    "\rAOF 恢复进度 [{}{}] {}%",
+                    "=".repeat(bar_len),
+                    " ".repeat(50 - bar_len),
+                    progress
+                );
+                io::stdout().flush()?;
+            }
         }
+
+        tail_length = size - consumed;
+        file_data.copy_within(consumed..size, 0);
     }
 
-    // 【新增】如果文件读取结束了，但 transaction_buffer 里还有东西，说明遇到了断电撕裂！
-    // 没遇到 EXEC，我们直接丢弃这批数据，完成完美回滚。
-    if let Some(unfinished) = transaction_buffer {
+    println!();
+    if committed_offset < total_size {
+        // 去掉整组未提交事务或不完整命令，后续写入可以从有效边界继续追加。
+        file.set_len(committed_offset)?;
+        file.sync_all()?;
         println!(
-            "\n警告: 发现断电撕裂导致的不完整事务！已自动回滚 {} 条未提交命令。",
-            unfinished.len()
+            "已截断 AOF 文件尾部 {} 字节，保留完整写入",
+            total_size - committed_offset
         );
-    } else {
-        println!(); // 换行结束进度条
     }
 
     Ok(())
@@ -255,8 +222,389 @@ pub async fn explain_execute_aofcommand(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::EvictionType;
+    use crate::context::{CONN_STATE, ConnectionContent, ConnectionState};
+    use crate::core_execute::execute_command_normal;
+    use crate::db::eviction::MemoryCache;
+    use crate::db::eviction::traits::KvOperator;
+    use crate::error::{Expiration, Frame};
+    use crate::lua::lua_work::start_multi_lua_actor;
+    use bytes::Bytes;
+    use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use tokio::sync::mpsc;
+    use tokio::sync::{broadcast, mpsc};
+
+    fn test_connection() -> (Arc<ConnectionContent>, mpsc::Receiver<AofMessage>) {
+        let (aof_tx, rx) = mpsc::channel(16);
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let (_, receivce_lua) = flume::bounded(1);
+        let connection = Arc::new(ConnectionContent {
+            aof_tx,
+            shutdown_tx,
+            lua_sender: start_multi_lua_actor(1, 16),
+            receivce_lua,
+        });
+        (connection, rx)
+    }
+
+    fn command_frame(args: &[&str]) -> Frame {
+        Frame::Array(
+            args.iter()
+                .map(|arg| Frame::Bulk(Bytes::copy_from_slice(arg.as_bytes())))
+                .collect(),
+        )
+    }
+
+    fn command(args: &[&str]) -> Command {
+        Command::try_from(command_frame(args)).unwrap()
+    }
+
+    fn connection_state() -> ConnectionState {
+        ConnectionState {
+            selected_db: 0,
+            client_address: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn set_ex_logs_the_same_millisecond_deadline_as_memory() {
+        let (connection, mut rx) = test_connection();
+        let db = Db::new(&EvictionType::LRU);
+        let key = Arc::new("session".to_string());
+
+        CONN_STATE.scope(connection_state(), async {
+            execute_command_normal(command(&["SET", "session", "value", "EX", "60"]), &db, &connection)
+                .await
+                .unwrap();
+            let expires_at = db.store.lock_read(&key).await.select(&key).unwrap().expires_at;
+            let aof = rx.try_recv().unwrap();
+            let (frame, consumed) = parse_frame(&aof).unwrap().unwrap();
+            assert_eq!(consumed, aof.len());
+            let cmd = Command::try_from(frame).unwrap();
+            assert!(matches!(
+                &cmd,
+                Command::Set(set) if matches!(set.expiration, Some(Expiration::PXAT(ms)) if Some(ms) == expires_at)
+            ));
+
+            let recovered = Db::new(&EvictionType::LRU);
+            execute_command(cmd, &recovered).await.unwrap();
+            let recovered_expires_at = recovered
+                .store
+                .lock_read(&key)
+                .await
+                .select(&key)
+                .unwrap()
+                .expires_at;
+            assert_eq!(recovered_expires_at, expires_at);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn lua_aof_replays_only_applied_conditional_writes() {
+        let (connection, mut rx) = test_connection();
+        let db = Db::new(&EvictionType::LRU);
+
+        CONN_STATE
+            .scope(connection_state(), async {
+                execute_command_normal(command(&["SET", "existing", "old"]), &db, &connection)
+                    .await
+                    .unwrap();
+                let ignored = command(&[
+                    "EVAL",
+                    "return redis.call('SET', KEYS[1], 'ignored', 'NX')",
+                    "1",
+                    "existing",
+                ]);
+                assert_eq!(
+                    execute_command_normal(ignored, &db, &connection)
+                        .await
+                        .unwrap(),
+                    Frame::Null
+                );
+                let mut aof = rx.try_recv().unwrap();
+                assert!(matches!(
+                    rx.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ));
+
+                let mixed = command(&[
+                    "EVAL",
+                    "redis.call('SET', KEYS[1], 'ignored', 'NX'); \
+                 redis.call('SET', KEYS[2], 'ignored', 'XX'); \
+                 return redis.call('SET', KEYS[3], 'created', 'NX')",
+                    "3",
+                    "existing",
+                    "missing",
+                    "new",
+                ]);
+                assert_eq!(
+                    execute_command_normal(mixed, &db, &connection)
+                        .await
+                        .unwrap(),
+                    Frame::Simple("OK".into())
+                );
+                aof.extend(rx.try_recv().unwrap());
+                let unique = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let path = std::env::temp_dir().join(format!("kv-aof-lua-{unique}.aof"));
+                tokio::fs::write(&path, aof).await.unwrap();
+                let mut recovered = Db::new(&EvictionType::LRU);
+                let result =
+                    explain_execute_aofcommand(path.to_str().unwrap(), &mut recovered).await;
+                tokio::fs::remove_file(path).await.unwrap();
+                result.unwrap();
+
+                for (key, expected) in [
+                    ("existing", Frame::Bulk(Bytes::from_static(b"old"))),
+                    ("missing", Frame::Null),
+                    ("new", Frame::Bulk(Bytes::from_static(b"created"))),
+                ] {
+                    assert_eq!(
+                        execute_command(command(&["GET", key]), &db).await.unwrap(),
+                        expected
+                    );
+                    assert_eq!(
+                        execute_command(command(&["GET", key]), &recovered)
+                            .await
+                            .unwrap(),
+                        expected
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn mset_holds_all_shards_until_aof_enqueue() {
+        if CONFIG.num_shards < 2 {
+            return;
+        }
+        let keys: Vec<_> = (0..1024)
+            .map(|index| format!("mset-regression-{index:04}"))
+            .collect();
+        let pair = keys
+            .windows(2)
+            .find(|pair| {
+                MemoryCache::get_shard_index(&pair[0]) < MemoryCache::get_shard_index(&pair[1])
+            })
+            .unwrap();
+        let (lower, higher) = (&pair[0], &pair[1]);
+        let lower_shard = MemoryCache::get_shard_index(lower);
+        let higher_shard = MemoryCache::get_shard_index(higher);
+        let (connection, mut rx) = test_connection();
+        let db = Db::new(&EvictionType::LRU);
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("kv-aof-mset-{unique}.aof"));
+        let path_str = path.to_str().unwrap();
+
+        CONN_STATE
+            .scope(connection_state(), async {
+                let higher_guard = db.store.get_lock_write(0, higher_shard).await;
+                let lower_lock = &db.store.store[0].message[lower_shard];
+                let mset_args = ["MSET", higher, "first", lower, "group", higher, "last"];
+                let set_args = ["SET", lower, "following"];
+                let mut mset = Box::pin(execute_command_normal(
+                    command(&mset_args),
+                    &db,
+                    &connection,
+                ));
+                assert!(futures::poll!(&mut mset).is_pending());
+                // 参数顺序与分片顺序相反，等待高分片时仍应持有低分片。
+                assert!(lower_lock.try_read().is_err());
+
+                let queue_capacity = connection.aof_tx.max_capacity();
+                for _ in 0..queue_capacity {
+                    connection.aof_tx.try_send(Vec::new()).unwrap();
+                }
+                drop(higher_guard);
+                assert!(futures::poll!(&mut mset).is_pending());
+                assert!(lower_lock.try_read().is_err());
+
+                let mut set = Box::pin(execute_command_normal(
+                    command(&set_args),
+                    &db,
+                    &connection,
+                ));
+                assert!(futures::poll!(&mut set).is_pending());
+                for _ in 0..queue_capacity {
+                    assert!(rx.try_recv().unwrap().is_empty());
+                }
+                let (mset_reply, set_reply) = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    async { tokio::try_join!(mset, set) },
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(mset_reply, Frame::Simple("OK".into()));
+                assert_eq!(set_reply, Frame::Simple("OK".into()));
+
+                drop(connection);
+                aof_writer_task(rx, path_str).await;
+                assert_eq!(
+                    tokio::fs::read(&path).await.unwrap(),
+                    [
+                        command_frame(&mset_args).serialize(),
+                        command_frame(&set_args).serialize(),
+                    ]
+                    .concat()
+                );
+                let mut recovered = Db::new(&EvictionType::LRU);
+                explain_execute_aofcommand(path_str, &mut recovered)
+                    .await
+                    .unwrap();
+                for current in [&db, &recovered] {
+                    for (key, value) in [(lower, b"following".as_slice()), (higher, b"last")] {
+                        assert_eq!(
+                            execute_command(command(&["GET", key]), current)
+                                .await
+                                .unwrap(),
+                            Frame::Bulk(Bytes::copy_from_slice(value))
+                        );
+                    }
+                }
+            })
+            .await;
+        tokio::fs::remove_file(path).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mset_leaves_all_keys_untouched_if_aof_queue_is_closed() {
+        let (connection, rx) = test_connection();
+        let db = Db::new(&EvictionType::LRU);
+
+        CONN_STATE
+            .scope(connection_state(), async {
+                execute_command_normal(command(&["SET", "existing", "old"]), &db, &connection)
+                    .await
+                    .unwrap();
+                drop(rx);
+
+                let result = execute_command_normal(
+                    command(&["MSET", "existing", "modified", "missing", "created"]),
+                    &db,
+                    &connection,
+                )
+                .await;
+                assert!(result.is_err());
+
+                for (key, expected) in [
+                    ("existing", Frame::Bulk(Bytes::from_static(b"old"))),
+                    ("missing", Frame::Null),
+                ] {
+                    assert_eq!(
+                        execute_command(command(&["GET", key]), &db).await.unwrap(),
+                        expected
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn recovery_repairs_torn_tail_before_future_appends() {
+        let set = |key, value| command_frame(&["SET", key, value]).serialize();
+        let multi = command_frame(&["MULTI"]).serialize();
+        let exec = command_frame(&["EXEC"]).serialize();
+        let committed = [
+            set("normal", "value"),
+            multi.clone(),
+            set("lua-committed", "value"),
+            exec.clone(),
+        ]
+        .concat();
+        let uncommitted = [multi, set("discarded", "value")].concat();
+        let standalone = set("discarded", "value");
+        let appended = set("after-repair", "kept");
+        let cases = [
+            uncommitted.clone(),
+            [uncommitted.as_slice(), &exec[..exec.len() - 1]].concat(),
+            standalone[..standalone.len() - 1].to_vec(),
+        ];
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+
+        for (index, tail) in cases.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!("kv-aof-repair-{unique}-{index}.aof"));
+            tokio::fs::write(&path, [committed.as_slice(), tail].concat())
+                .await
+                .unwrap();
+            let path_str = path.to_str().unwrap();
+
+            CONN_STATE
+                .scope(connection_state(), async {
+                    let first = Db::new(&EvictionType::LRU);
+                    {
+                        let mut file = std::fs::OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .open(path_str)
+                            .unwrap();
+                        // 小缓冲区使事务和命令跨越多个读取块。
+                        replay_aof(&mut file, &first, 48).await.unwrap();
+                    }
+                    assert_eq!(tokio::fs::read(&path).await.unwrap(), committed);
+                    assert_eq!(
+                        execute_command(command(&["GET", "discarded"]), &first)
+                            .await
+                            .unwrap(),
+                        Frame::Null
+                    );
+
+                    let (tx, rx) = mpsc::channel(1);
+                    tx.send(appended.clone()).await.unwrap();
+                    drop(tx);
+                    aof_writer_task(rx, path_str).await;
+
+                    let mut recovered = Db::new(&EvictionType::LRU);
+                    explain_execute_aofcommand(path_str, &mut recovered)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        tokio::fs::read(&path).await.unwrap(),
+                        [committed.as_slice(), appended.as_slice()].concat()
+                    );
+                    for (key, expected) in [
+                        ("normal", Frame::Bulk(Bytes::from_static(b"value"))),
+                        ("lua-committed", Frame::Bulk(Bytes::from_static(b"value"))),
+                        ("after-repair", Frame::Bulk(Bytes::from_static(b"kept"))),
+                        ("discarded", Frame::Null),
+                    ] {
+                        assert_eq!(
+                            execute_command(command(&["GET", key]), &recovered)
+                                .await
+                                .unwrap(),
+                            expected
+                        );
+                    }
+                })
+                .await;
+
+            tokio::fs::remove_file(path).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_creates_an_empty_aof_on_first_start() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("kv-aof-first-start-{unique}.aof"));
+        let mut db = Db::new(&EvictionType::LRU);
+        explain_execute_aofcommand(path.to_str().unwrap(), &mut db)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::metadata(&path).await.unwrap().len(), 0);
+        tokio::fs::remove_file(path).await.unwrap();
+    }
 
     #[tokio::test]
     async fn writer_drains_channel_after_all_senders_are_dropped() {
