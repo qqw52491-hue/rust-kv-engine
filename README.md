@@ -73,6 +73,24 @@
 * **原生 JSON Pointer 标准支持:** 严格遵循 IETF **RFC 6901** 标准，支持通过 `/address/city` 等路径规范直接访问内部叶子节点，彻底解决 `.` 分割路径带来的转义和解析歧义。
 * **$O(D)$ 极速原地修改:** 引擎在收到长路径修改指令（如 `JSON.SET user:1 /age 26`）时，借助标准库 `pointer_mut` 的极致优化，仅需 $O(层级深度)$ 的微小开销即可在内存中实现精准原地替换。相比于传统 "GET -> 反序列化 -> 修改 -> 序列化 -> SET" 模式，网络 I/O 节省近 99%，并结合细粒度写锁彻底消灭并发更新覆盖 (Lost Update) 的死局。
 
+## 本机运行一主一从
+
+先运行 `cargo build --release --locked`，再在两个终端分别运行下面两条命令。
+
+```sh
+SERVER_ADDR=127.0.0.1:6380 METRICS_ADDR=127.0.0.1:9091 AOF_FILE_PATH=primary.aof REPLICA_OF= ./target/release/kv
+```
+
+```sh
+SERVER_ADDR=127.0.0.1:6381 METRICS_ADDR=127.0.0.1:9092 REPLICA_OF=127.0.0.1:6380 ./target/release/kv
+```
+
+写入走主库，从库提供异步只读访问。首次连接时从库回放主库当前的 AOF。短暂断线时从库可继续提供已同步的数据，重连后从最后一条已完整回放的记录接着读。Lua 的一组写入在从库一起生效。主库进程更换或从库重启时，从库重新回放主库的 AOF。
+
+这版依赖主库保留完整 AOF。内存压力触发的淘汰当前没有写入 AOF。复制连接未配置认证，请在本机或可信网络内使用。
+
+端到端测试可用 `cargo test --locked --test replication` 运行。
+
 ## 📦 已支持的命令 (Supported Commands)
 
 目前 Rust-KV 已经实现并支持了以下核心命令集：

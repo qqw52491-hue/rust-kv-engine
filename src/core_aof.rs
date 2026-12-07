@@ -3,7 +3,7 @@ use std::error::Error;
 use std::io::{self, Read, Write};
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncWriteExt, BufWriter};
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::{mpsc::Receiver, watch};
 
 use crate::Db;
 use crate::config::{AofFsync, CONFIG};
@@ -14,98 +14,113 @@ use crate::error::Command;
 // 定义管道里传递的消息类型，这里就是序列化后的命令
 pub type AofMessage = Vec<u8>;
 
-pub async fn aof_writer_task(mut rx: Receiver<AofMessage>, path: &str) {
-    // 打开 AOF 文件
+pub(crate) async fn aof_writer_task(
+    mut rx: Receiver<AofMessage>,
+    path: &str,
+    published: Option<watch::Sender<u64>>,
+) -> io::Result<()> {
     let mut file = BufWriter::new(
         OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .await
-            .unwrap(),
+            .await?,
     );
-
-    // 1. 初始化缓冲区 (只分配一次内存，复用)
+    let mut offset = file.get_ref().metadata().await?.len();
     let mut buffer: Vec<AofMessage> = Vec::with_capacity(5000);
-    
-    // 定时器：每秒触发一次真正的物理刷盘 (类似 Redis 的 everysec)
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
 
     loop {
         tokio::select! {
-            // 分支 1：通道里有新命令来了
             msg_opt = rx.recv() => {
-                let first_msg = match msg_opt {
-                    Some(m) => m,
-                    None => break, // 通道关闭，准备停机
+                let Some(first_msg) = msg_opt else {
+                    break;
                 };
-
                 buffer.push(first_msg);
-
-                // 贪婪批处理：一口气把通道里积压的都拿出来，最多 5000 条
                 while buffer.len() < 5000 {
                     match rx.try_recv() {
                         Ok(msg) => buffer.push(msg),
-                        Err(_) => break, 
+                        Err(_) => break,
                     }
                 }
 
-                // 批量落盘 (写到 OS 缓存)
                 for msg in &buffer {
-                    if let Err(e) = file.write_all(msg).await {
-                        tracing::error!("AOF 写入失败: {}", e);
-                    }
+                    file.write_all(msg).await?;
+                    offset += msg.len() as u64;
                 }
-                // flush 将缓冲内容交给操作系统 Page Cache，速度极快
-                if let Err(e) = file.flush().await {
-                    tracing::error!("AOF 刷盘失败: {}", e);
-                }
-
-                // Always 模式：每次写入后立即物理落盘 (极低 QPS)
+                file.flush().await?;
                 if CONFIG.aof_fsync == AofFsync::Always {
-                    if let Err(e) = file.get_ref().sync_data().await {
-                        tracing::error!("AOF Always sync_data 失败: {}", e);
-                    }
+                    file.get_ref().sync_data().await?;
                 }
-
+                // Readers may stream only bytes from fully written batches.
+                if let Some(published) = &published {
+                    published.send_replace(offset);
+                }
                 buffer.clear();
             }
-            // 分支 2：每一秒钟到了
             _ = interval.tick() => {
-                // EverySec 模式：每秒后台强制执行一次物理落盘
                 if CONFIG.aof_fsync == AofFsync::EverySec {
-                    if let Err(e) = file.get_ref().sync_data().await {
-                        tracing::error!("AOF 每秒后台定时 sync_data 失败: {}", e);
-                    }
+                    file.get_ref().sync_data().await?;
                 }
             }
         }
     }
 
-    // --- 7. 【安全着陆】停机收尾逻辑 ---
-    // 所有 Sender 已释放，通道内仍可能有少量数据，最终排空并同步到存储设备。
-    println!("AOF 正在执行最后的数据落盘 (Draining)...");
+    file.get_ref().sync_data().await?;
+    println!("AOF 任务已安全退出，停机前数据已同步到磁盘。");
+    Ok(())
+}
 
-    // 把剩下的全捞出来
-    while let Ok(msg) = rx.try_recv() {
-        buffer.push(msg);
-    }
+pub(crate) const MAX_AOF_FRAME_SIZE: usize = 512 * 1024 * 1024;
 
-    // 最后一次写入
-    if !buffer.is_empty() {
-        for msg in &buffer {
-            if let Err(e) = file.write_all(msg).await {
-                tracing::error!("AOF 最终写入失败: {}", e);
+#[derive(Default)]
+pub(crate) struct AofReplay {
+    transaction: Option<Vec<Command>>,
+}
+
+pub(crate) enum ReplayEntry {
+    Command(Command),
+    Transaction(Vec<Command>),
+}
+
+impl AofReplay {
+    pub(crate) fn push(&mut self, command: Command) -> io::Result<Option<ReplayEntry>> {
+        match command {
+            Command::Multi(_) if self.transaction.is_none() => {
+                self.transaction = Some(Vec::new());
+                Ok(None)
+            }
+            Command::Multi(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "nested AOF MULTI")),
+            Command::Exec(_) => self
+                .transaction
+                .take()
+                .map(|commands| Some(ReplayEntry::Transaction(commands)))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "AOF EXEC without MULTI")),
+            command => {
+                if let Some(commands) = &mut self.transaction {
+                    commands.push(command);
+                    Ok(None)
+                } else {
+                    Ok(Some(ReplayEntry::Command(command)))
+                }
             }
         }
     }
-    if let Err(e) = file.flush().await {
-        tracing::error!("AOF 最终 flush 失败: {}", e);
-    }
-    if let Err(e) = file.get_ref().sync_data().await {
-        tracing::error!("AOF 最终 sync_data 失败: {}", e);
-    } else {
-        println!("AOF 任务已安全退出，停机前数据已同步到磁盘。");
+}
+
+impl ReplayEntry {
+    pub(crate) async fn apply(self, db: &Db) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let commands = match self {
+            Self::Command(command) => {
+                execute_command(command, db).await?;
+                return Ok(());
+            }
+            Self::Transaction(commands) => commands,
+        };
+        for command in commands {
+            execute_command(command, db).await?;
+        }
+        Ok(())
     }
 }
 
@@ -119,7 +134,7 @@ pub async fn explain_execute_aofcommand(
         .create(true)
         .truncate(false)
         .open(path)?;
-    replay_aof(&mut file, db, 512 * 1024 * 1024).await
+    replay_aof(&mut file, db, MAX_AOF_FRAME_SIZE).await
 }
 
 async fn replay_aof(
@@ -141,7 +156,7 @@ async fn replay_aof(
     let mut tail_length = 0;
     let mut parsed_offset = 0_u64;
     let mut committed_offset = 0_u64;
-    let mut transaction = None;
+    let mut replay = AofReplay::default();
     let mut last_progress = 0;
 
     loop {
@@ -161,28 +176,10 @@ async fn replay_aof(
                 break;
             };
 
-            match Command::try_from(frame)? {
-                Command::Multi(_) => transaction = Some(Vec::new()),
-                Command::Exec(_) => {
-                    if let Some(commands) = transaction.take() {
-                        for command in commands {
-                            execute_command(command, db).await?;
-                        }
-                    }
-                }
-                command => {
-                    if let Some(commands) = &mut transaction {
-                        commands.push(command);
-                    } else {
-                        execute_command(command, db).await?;
-                    }
-                }
-            }
-
             consumed += frame_size;
             parsed_offset += frame_size as u64;
-            // 事务只有在读到 EXEC 并完整回放后，才推进可保留的文件边界。
-            if transaction.is_none() {
+            if let Some(entry) = replay.push(Command::try_from(frame)?)? {
+                entry.apply(db).await?;
                 committed_offset = parsed_offset;
             }
 
@@ -241,6 +238,7 @@ mod tests {
         let connection = Arc::new(ConnectionContent {
             aof_tx,
             set_batcher: None,
+            replication: None,
             shutdown_tx,
             lua_sender: start_multi_lua_actor(1, 16),
             receivce_lua,
@@ -521,7 +519,7 @@ mod tests {
                 assert_eq!(set_reply, Frame::Simple("OK".into()));
 
                 drop(connection);
-                aof_writer_task(rx, path_str).await;
+                aof_writer_task(rx, path_str, None).await.unwrap();
                 assert_eq!(
                     tokio::fs::read(&path).await.unwrap(),
                     [
@@ -637,7 +635,7 @@ mod tests {
                     let (tx, rx) = mpsc::channel(1);
                     tx.send(appended.clone()).await.unwrap();
                     drop(tx);
-                    aof_writer_task(rx, path_str).await;
+                    aof_writer_task(rx, path_str, None).await.unwrap();
 
                     let mut recovered = Db::new(&EvictionType::LRU);
                     explain_execute_aofcommand(path_str, &mut recovered)
@@ -694,7 +692,7 @@ mod tests {
         let (tx, rx) = mpsc::channel(4);
 
         let writer = tokio::spawn(async move {
-            aof_writer_task(rx, &writer_path).await;
+            aof_writer_task(rx, &writer_path, None).await.unwrap();
         });
         tx.send(b"first".to_vec()).await.unwrap();
         tx.send(b"second".to_vec()).await.unwrap();

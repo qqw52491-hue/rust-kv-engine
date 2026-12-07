@@ -12,8 +12,6 @@ use crate::{
     types::ValueEntry,
 };
 
-use super::publish_aof;
-
 const MAX_BATCH_SIZE: usize = 8;
 const SHARD_QUEUE_CAPACITY: usize = 128;
 
@@ -114,7 +112,7 @@ async fn run_queue(
             shard.insert(write.key, write.value);
             replies.push(write.reply);
         }
-        publish_aof(permit, log);
+        permit.send(log);
         drop(shard);
         for reply in replies.drain(..) {
             let _ = reply.send(Ok(()));

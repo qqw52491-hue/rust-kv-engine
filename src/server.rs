@@ -3,6 +3,7 @@ use crate::core_execute::execute_command_normal;
 use crate::core_explain::parse_frame;
 use crate::db::Db;
 use crate::error::{Command, Frame};
+use crate::replication::{Replication, master::PsyncRequest};
 use bytes::{Buf, BytesMut};
 use std::error::Error;
 use std::sync::Arc;
@@ -64,13 +65,20 @@ pub async fn handle_connection(
                         buf.advance(index + 2);
                     }
                 } else {
-                    if is_psync_request(&buf) {
-                        // 这是一个从节点 (Slave) 发起的复制握手，移交套接字给 Replication Hub 负责推流
-                        return crate::replication::handle_slave_psync(
-                            socket,
-                            connection_content.shutdown_tx.clone(),
-                        )
-                        .await;
+                    match PsyncRequest::parse(&buf) {
+                        Ok(Some(request)) => {
+                            if let Some(Replication::Primary(primary)) = &connection_content.replication {
+                                primary.serve(socket, request, receiver).await?;
+                            } else {
+                                socket.write_all(b"-ERR PSYNC requires a primary\r\n").await?;
+                            }
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            socket.write_all(&Frame::Error(error.to_string()).serialize()).await?;
+                            return Ok(());
+                        }
+                        Ok(None) => {}
                     }
                     match explain_execute_command(&mut buf, &db, &connection_content).await
                     {
@@ -166,11 +174,6 @@ fn find_crlf_idiomatic(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|window| window == b"\r\n")
 }
 
-fn is_psync_request(buf: &[u8]) -> bool {
-    let s = String::from_utf8_lossy(buf);
-    s.contains("PSYNC") || s.contains("psync")
-}
-
 /// 使用 Linux writev (Vectored I/O) 实现的零拷贝批量写入辅助函数。
 /// 将多个独立的响应 Memory Buffer 组合成 IoSlice 数组，内核直接按指针发送，避免用户态内存拷贝。
 async fn write_all_vectored(
@@ -213,6 +216,7 @@ mod tests {
         let (_, receivce_lua) = flume::bounded(1);
         let connection = Arc::new(ConnectionContent {
             set_batcher: Some(SetBatcher::new(&db, &aof_tx)),
+            replication: None,
             aof_tx,
             shutdown_tx,
             lua_sender: LuaRouter { senders: vec![] },

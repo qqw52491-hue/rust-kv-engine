@@ -7,7 +7,6 @@ use crate::{
     db::{Db, LockedDb},
     error::{Command, Frame, KvError},
     lua::lua_work::CURRENT_ENV,
-    replication::master::{REPLICATION_HUB, broadcast_bytes_to_slaves},
 };
 use std::sync::Arc;
 
@@ -84,42 +83,29 @@ pub enum CommandContext {
 impl CommandContext {
     /// 记录已经生效的写入。需要保持写入顺序时，调用方应在释放写锁前调用。
     pub async fn send_aof(&self, cmd: Command) {
-        let connect_content = match self {
-            Self::Normal { connect_content, .. } => connect_content,
+        if let Err(error) = self.write_aof(cmd).await {
+            tracing::error!(%error, "AOF append failed");
+        }
+    }
+
+    pub(crate) async fn write_aof(&self, cmd: Command) -> Result<(), KvError> {
+        match self {
+            Self::Normal { connect_content, .. } => cmd
+                .encode_aof_command(crate::aof_encoder::AofContent {
+                    aof_tx: &connect_content.aof_tx,
+                    shutdown_tx: &connect_content.shutdown_tx,
+                })
+                .await
+                .map_err(|error| KvError::ProtocolError(format!("AOF 写入失败: {error}"))),
             Self::Lua { .. } => {
                 CURRENT_ENV.with_borrow_mut(|current| {
                     let env = current.as_mut().expect("Lua 命令需要执行环境");
                     env.lua_aof_buffer.push(cmd);
                 });
-                return;
+                Ok(())
             }
-            Self::Recovery { .. } => return,
-        };
-
-        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
-        if let Err(e) = cmd
-            .encode_aof_command(crate::aof_encoder::AofContent {
-                aof_tx: &tx,
-                shutdown_tx: &connect_content.shutdown_tx,
-            })
-            .await
-        {
-            eprintln!("AOF Append Failed: {}", e);
+            Self::Recovery { .. } => Ok(()),
         }
-
-        while let Ok(msg) = rx.try_recv() {
-            let _ = connect_content.aof_tx.send(msg.clone()).await;
-            crate::replication::master::broadcast_bytes_to_slaves(msg);
-        }
-    }
-}
-
-fn publish_aof(permit: tokio::sync::mpsc::Permit<'_, Vec<u8>>, bytes: Vec<u8>) {
-    if REPLICATION_HUB.receiver_count() == 0 {
-        permit.send(bytes);
-    } else {
-        permit.send(bytes.clone());
-        broadcast_bytes_to_slaves(bytes);
     }
 }
 

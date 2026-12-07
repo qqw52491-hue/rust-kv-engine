@@ -107,6 +107,12 @@ impl MemoryCacheNode {
     }
 }
 
+impl Drop for MemoryCacheNode {
+    fn drop(&mut self) {
+        GLOBAL_MEMORY.fetch_sub(*self.approx_memory.get_mut(), Ordering::Relaxed);
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct MemoryCache {
     pub message: Vec<Arc<RwLock<MemoryCacheNode>>>,

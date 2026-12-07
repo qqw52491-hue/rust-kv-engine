@@ -8,9 +8,8 @@ use crate::{
     error::{Command, Expiration, Frame, GetCommand, KvError, SetCommand},
     executor::{
         CommandContext, Executor, bytes_to_i64_fast, calculate_expiration_timestamp_ms,
-        parse_int_from_bytes, publish_aof,
+        parse_int_from_bytes,
     },
-    replication::master::broadcast_bytes_to_slaves,
     types::{Element, Value, ValueEntry},
 };
 
@@ -66,14 +65,20 @@ impl Executor for SetCommand {
                 }
             }
 
-            map.insert(self.key.clone(), value_obj);
-
             // 写锁保持到入队结束，使同一分片的日志顺序与内存写入顺序一致。
-            if let Some((connect_content, bytes)) = aof {
-                match connect_content.aof_tx.reserve().await {
-                    Ok(permit) => publish_aof(permit, bytes),
-                    Err(_) => broadcast_bytes_to_slaves(bytes),
-                }
+            let aof = if let Some((connect_content, bytes)) = aof {
+                let permit = connect_content
+                    .aof_tx
+                    .reserve()
+                    .await
+                    .map_err(|_| KvError::ProtocolError("AOF 写入队列已关闭".into()))?;
+                Some((permit, bytes))
+            } else {
+                None
+            };
+            map.insert(self.key.clone(), value_obj);
+            if let Some((permit, bytes)) = aof {
+                permit.send(bytes);
             } else if matches!(&ctx, CommandContext::Lua { .. }) {
                 ctx.send_aof(Command::Set(SetCommand {
                     key: self.key.clone(),
@@ -171,8 +176,7 @@ impl Executor for MSetCommand {
         }
 
         if let Some((permit, bytes)) = aof {
-            permit.send(bytes.clone());
-            crate::replication::master::broadcast_bytes_to_slaves(bytes);
+            permit.send(bytes);
         } else if matches!(&ctx, CommandContext::Lua { .. }) {
             ctx.send_aof(Command::MSet(self.clone())).await;
         }

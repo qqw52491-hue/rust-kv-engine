@@ -1,10 +1,11 @@
 use once_cell::sync::Lazy;
-use std::env;
+use std::{env, net::SocketAddr};
 use dotenvy::dotenv;
 
 pub struct Config {
     pub eviction_type: EvictionType,
     pub server_addr: String,
+    pub metrics_addr: SocketAddr,
     pub aof_file_path: String,
     pub lua_worker_count: usize,
     pub lua_queue_depth: usize,
@@ -64,6 +65,10 @@ pub static CONFIG: Lazy<Config> = Lazy::new(|| {
     };
 
     let server_addr = env::var("SERVER_ADDR").unwrap_or_else(|_| "0.0.0.0:6380".to_string());
+    let metrics_addr = env::var("METRICS_ADDR")
+        .unwrap_or_else(|_| "0.0.0.0:9091".to_string())
+        .parse()
+        .expect("METRICS_ADDR must be an IP address and port");
     let aof_file_path = env::var("AOF_FILE_PATH").unwrap_or_else(|_| "database.aof".to_string());
     let replica_of = env::var("REPLICA_OF").ok().filter(|s| !s.trim().is_empty());
     if let Some(ref master) = replica_of {
@@ -102,6 +107,7 @@ pub static CONFIG: Lazy<Config> = Lazy::new(|| {
     Config {
         eviction_type,
         server_addr,
+        metrics_addr,
         aof_file_path,
         lua_worker_count,
         lua_queue_depth,

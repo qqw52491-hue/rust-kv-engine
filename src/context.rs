@@ -2,7 +2,7 @@ use flume::Receiver;
 use mlua::Lua;
 use tokio::{sync::mpsc::Sender, task_local};
 
-use crate::{executor::set_batch::SetBatcher, lua::lua_work::LuaRouter};
+use crate::{executor::set_batch::SetBatcher, lua::lua_work::LuaRouter, replication::Replication};
 
 // 定义我们想为每个任务独立存储的状态
 #[derive(Clone, Debug)]
@@ -14,6 +14,7 @@ pub struct ConnectionState {
 pub struct ConnectionContent {
     pub aof_tx: Sender<Vec<u8>>,
     pub(crate) set_batcher: Option<SetBatcher>,
+    pub(crate) replication: Option<Replication>,
     pub shutdown_tx: tokio::sync::broadcast::Sender<()>,
     pub lua_sender: LuaRouter,
     pub receivce_lua: Receiver<Lua>,

@@ -1,0 +1,298 @@
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+struct Node(Child);
+
+impl Node {
+    fn start(address: SocketAddr, aof: &Path, primary: Option<SocketAddr>) -> Self {
+        Self(
+            Command::new(env!("CARGO_BIN_EXE_kv"))
+                .env("SERVER_ADDR", address.to_string())
+                .env("METRICS_ADDR", "127.0.0.1:0")
+                .env("AOF_FILE_PATH", aof)
+                .env("AOF_FSYNC", "EverySec")
+                .env(
+                    "REPLICA_OF",
+                    primary.map_or_else(String::new, |addr| addr.to_string()),
+                )
+                .env("NUM_SHARDS", "4")
+                .env("LUA_WORKER_COUNT", "1")
+                .env("LUA_VM_POOL_SIZE", "50")
+                .env("LUA_QUEUE_DEPTH", "16")
+                .env("TOKIO_WORKER_THREADS", "2")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "rust-kv-replication-{}-{:016x}",
+            std::process::id(),
+            rand::random::<u64>(),
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn resp(args: &[&str]) -> Vec<u8> {
+    let mut bytes = format!("*{}\r\n", args.len()).into_bytes();
+    for arg in args {
+        bytes.extend(format!("${}\r\n{}\r\n", arg.len(), arg).bytes());
+    }
+    bytes
+}
+
+fn connect(address: SocketAddr) -> io::Result<TcpStream> {
+    let socket = TcpStream::connect_timeout(&address, TIMEOUT)?;
+    socket.set_read_timeout(Some(TIMEOUT))?;
+    socket.set_write_timeout(Some(TIMEOUT))?;
+    socket.set_nodelay(true)?;
+    Ok(socket)
+}
+
+fn read_bytes(reader: &mut impl Read, size: usize) -> Vec<u8> {
+    let mut buf = vec![0; size];
+    reader.read_exact(&mut buf).unwrap();
+    buf
+}
+
+fn command(address: SocketAddr, args: &[&str], expected: &[u8]) {
+    let mut socket = connect(address).unwrap();
+    socket.write_all(&resp(args)).unwrap();
+    assert_eq!(
+        read_bytes(&mut socket, expected.len()),
+        expected,
+        "{args:?}"
+    );
+}
+
+fn wait_for(address: SocketAddr, args: &[&str], expected: &[u8]) {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut received = vec![0; expected.len()];
+    loop {
+        if let Ok(mut socket) = connect(address) {
+            socket
+                .set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            socket.write_all(&resp(args)).unwrap();
+            if socket.read_exact(&mut received).is_ok() && received == expected {
+                return;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{args:?}, expected {expected:?}, received {received:?}"
+        );
+        sleep(Duration::from_millis(20));
+    }
+}
+
+fn accept_replica(listener: &TcpListener, request: &[u8]) -> TcpStream {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match listener.accept() {
+            Ok((mut socket, _)) => {
+                socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+                socket.set_write_timeout(Some(TIMEOUT)).unwrap();
+                socket.set_nodelay(true).unwrap();
+                assert_eq!(read_bytes(&mut socket, request.len()), request);
+                return socket;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "replica did not connect");
+                sleep(Duration::from_millis(20));
+            }
+            Err(error) => panic!("accepting replica: {error}"),
+        }
+    }
+}
+
+fn upstream(address: SocketAddr, request: &[u8]) -> (BufReader<TcpStream>, String) {
+    let mut socket = BufReader::new(connect(address).unwrap());
+    socket.get_mut().write_all(&request[..15]).unwrap();
+    socket.get_mut().write_all(&request[15..]).unwrap();
+    let mut header = String::new();
+    socket.read_line(&mut header).unwrap();
+    (socket, header)
+}
+
+fn forward(upstream: &mut impl Read, replica: &mut TcpStream, expected: &[u8]) {
+    let bytes = read_bytes(upstream, expected.len());
+    assert_eq!(bytes, expected);
+    replica.write_all(&bytes).unwrap();
+}
+
+#[test]
+fn replica_resumes_at_the_last_applied_aof_record() {
+    let dir = TestDir::new();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let primary_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let replica_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary_addr = primary_port.local_addr().unwrap();
+    let replica_addr = replica_port.local_addr().unwrap();
+    drop(primary_port);
+    let primary = Node::start(primary_addr, &dir.0.join("primary.aof"), None);
+    wait_for(primary_addr, &["PING"], b"+PONG\r\n");
+
+    let initial_set = ["SET", "shared", "PSYNC"];
+    command(primary_addr, &initial_set, b"+OK\r\n");
+    drop(replica_port);
+    let replica_file = dir.0.join("replica.aof");
+    let _replica = Node::start(
+        replica_addr,
+        &replica_file,
+        Some(proxy.local_addr().unwrap()),
+    );
+
+    let request = resp(&["PSYNC", "?", "0"]);
+    let mut downstream = accept_replica(&proxy, &request);
+    wait_for(
+        replica_addr,
+        &["GET", "shared"],
+        b"-LOADING replica is synchronizing\r\n",
+    );
+    let initial = resp(&initial_set);
+    let deadline = Instant::now() + TIMEOUT;
+    let (mut stream, header) = loop {
+        let (stream, header) = upstream(primary_addr, &request);
+        let fields: Vec<_> = header.split_ascii_whitespace().collect();
+        assert_eq!(fields[0], "+FULLRESYNC");
+        if fields[2].parse::<usize>().unwrap() == initial.len() {
+            break (stream, header);
+        }
+        assert!(Instant::now() < deadline, "primary did not publish its AOF");
+        sleep(Duration::from_millis(20));
+    };
+    let id = header.split_ascii_whitespace().nth(1).unwrap();
+    downstream.write_all(header.as_bytes()).unwrap();
+    command(
+        replica_addr,
+        &["GET", "shared"],
+        b"-LOADING replica is synchronizing\r\n",
+    );
+    forward(&mut stream, &mut downstream, &initial);
+    wait_for(replica_addr, &["GET", "shared"], b"$5\r\nPSYNC\r\n");
+    command(
+        replica_addr,
+        &["SET", "shared", "local"],
+        b"-READONLY replica accepts only reads\r\n",
+    );
+
+    let live_set = ["SET", "shared", "set"];
+    let live_mset = ["MSET", "shared", "mset", "other", "old"];
+    command(primary_addr, &live_set, b"+OK\r\n");
+    command(primary_addr, &live_mset, b"+OK\r\n");
+    let live = [resp(&live_set), resp(&live_mset)].concat();
+    forward(&mut stream, &mut downstream, &live);
+    wait_for(
+        replica_addr,
+        &["MGET", "shared", "other"],
+        b"*2\r\n$4\r\nmset\r\n$3\r\nold\r\n",
+    );
+
+    let lua = "local v = redis.call('GET', KEYS[1]); redis.call('SET', KEYS[1], v .. '-lua'); redis.call('SET', KEYS[2], 'lua'); return 'ok'";
+    command(
+        primary_addr,
+        &["EVAL", lua, "2", "shared", "other"],
+        b"$2\r\nok\r\n",
+    );
+    let partial = [resp(&["MULTI"]), resp(&["SET", "shared", "mset-lua"])].concat();
+    let last_lua_write = resp(&["SET", "other", "lua"]);
+    forward(&mut stream, &mut downstream, &partial);
+    forward(&mut stream, &mut downstream, &last_lua_write[..10]);
+    sleep(Duration::from_millis(50));
+    command(
+        replica_addr,
+        &["MGET", "shared", "other"],
+        b"*2\r\n$4\r\nmset\r\n$3\r\nold\r\n",
+    );
+    downstream.shutdown(Shutdown::Both).unwrap();
+    drop(downstream);
+    drop(stream);
+
+    // These commands complete while the replica has no upstream connection.
+    let offline_set = ["SET", "offline", "yes"];
+    let offline_mset = ["MSET", "other", "latest", "second", "also"];
+    command(primary_addr, &offline_set, b"+OK\r\n");
+    command(primary_addr, &offline_mset, b"+OK\r\n");
+    command(replica_addr, &["GET", "offline"], b"$-1\r\n");
+
+    let offset = (initial.len() + live.len()).to_string();
+    let request = resp(&["PSYNC", id, &offset]);
+    let mut downstream = accept_replica(&proxy, &request);
+    let (mut stream, header) = upstream(primary_addr, &request);
+    assert_eq!(header, format!("+CONTINUE {id} {offset}\r\n"));
+    downstream.write_all(header.as_bytes()).unwrap();
+    let backlog = [
+        partial,
+        last_lua_write,
+        resp(&["EXEC"]),
+        resp(&offline_set),
+        resp(&offline_mset),
+    ]
+    .concat();
+    forward(&mut stream, &mut downstream, &backlog);
+    wait_for(
+        replica_addr,
+        &["MGET", "shared", "other", "offline", "second"],
+        b"*4\r\n$8\r\nmset-lua\r\n$6\r\nlatest\r\n$3\r\nyes\r\n$4\r\nalso\r\n",
+    );
+
+    let after = ["SET", "shared", "after"];
+    command(primary_addr, &after, b"+OK\r\n");
+    forward(&mut stream, &mut downstream, &resp(&after));
+    wait_for(replica_addr, &["GET", "shared"], b"$5\r\nafter\r\n");
+    assert!(!replica_file.exists());
+
+    // A different primary history forces a full sync and replaces stale data.
+    downstream.shutdown(Shutdown::Both).unwrap();
+    drop(downstream);
+    drop(stream);
+    drop(primary);
+    let _replacement = Node::start(primary_addr, &dir.0.join("replacement.aof"), None);
+    wait_for(primary_addr, &["PING"], b"+PONG\r\n");
+    let replacement = ["SET", "fresh", "new"];
+    command(primary_addr, &replacement, b"+OK\r\n");
+
+    let offset = (initial.len() + live.len() + backlog.len() + resp(&after).len()).to_string();
+    let request = resp(&["PSYNC", id, &offset]);
+    let mut downstream = accept_replica(&proxy, &request);
+    let (mut stream, header) = upstream(primary_addr, &request);
+    let fields: Vec<_> = header.split_ascii_whitespace().collect();
+    assert_eq!(fields[0], "+FULLRESYNC");
+    assert_ne!(fields[1], id);
+    downstream.write_all(header.as_bytes()).unwrap();
+    forward(&mut stream, &mut downstream, &resp(&replacement));
+    wait_for(
+        replica_addr,
+        &["MGET", "fresh", "shared"],
+        b"*2\r\n$3\r\nnew\r\n$-1\r\n",
+    );
+}

@@ -4,6 +4,7 @@ use crate::Db;
 use crate::context::ConnectionContent;
 use crate::error::{Command, Frame, KvError};
 use crate::executor::{CommandContext, Executor};
+use crate::replication::Replication;
 
 static COMMANDS_TOTAL: OnceLock<metrics::Counter> = OnceLock::new();
 
@@ -76,6 +77,10 @@ pub async fn execute_command_normal(
     db: &Db,
     connect_content: &Arc<ConnectionContent>,
 ) -> Result<Frame, KvError> {
+    if let Some(Replication::Replica(replica)) = &connect_content.replication {
+        return replica.execute(command).await;
+    }
+
     let ctx = CommandContext::Normal {
         db: db.clone(),
         connect_content: Arc::clone(connect_content),

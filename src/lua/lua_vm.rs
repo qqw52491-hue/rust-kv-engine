@@ -42,15 +42,14 @@ impl EvalCommand {
             borrow.as_ref().unwrap().sessions.clone()
         });
         // 【在这里】统一进行错误类型转换
-        let final_result: Result<Frame, KvError> = result.map_err(|e| {
+        let mut final_result: Result<Frame, KvError> = result.map_err(|e| {
             // 把 mlua 的错误转成你的 KvError
             // 这样你的系统内部就统一了
             KvError::ProtocolError(format!("Lua脚本错误: {}", e))
         });
-        let commit_ok = final_result.is_ok();
         {
             let mut entry = sessions.lock().await;
-            if commit_ok {
+            if final_result.is_ok() {
                 // 【新增】在提交内存前，把所有成功的命令一起写入 AOF
                 let (buffer, ctx) = CURRENT_ENV.with(|cell| {
                     let mut borrow = cell.borrow_mut();
@@ -58,11 +57,14 @@ impl EvalCommand {
                     (std::mem::take(&mut env.lua_aof_buffer), env.ctx.clone())
                 });
 
-                if !buffer.is_empty() {
-                    let multi_group = crate::error::Command::MultiGroup(buffer);
-                    ctx.send_aof(multi_group).await;
+                if !buffer.is_empty()
+                    && let Err(error) = ctx.write_aof(Command::MultiGroup(buffer)).await
+                {
+                    final_result = Err(error);
                 }
+            }
 
+            if final_result.is_ok() {
                 // 拿出所有 guard 保证跨分片原子性提交，防止可见性窗口
                 let mut locks: Vec<LockedDb> = entry.drain().map(|(_, l)| l).collect();
                 for lock in locks.iter_mut() {

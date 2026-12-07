@@ -25,6 +25,7 @@ use crate::core_time::start_time_caching_task;
 use crate::db::Db;
 use crate::lua::lua_vm::init_lua_vm;
 use crate::lua::lua_work::start_multi_lua_actor;
+use crate::replication::{Replication, master::Primary, slave::Replica};
 use crate::server::handle_connection;
 use crate::shutdown::{ShutDown, shutdown_listener};
 use mlua::Lua;
@@ -41,13 +42,13 @@ use std::sync::atomic::Ordering;
   各种服务的编排和关联
 */
 pub async fn run() {
-    // 启动 Prometheus Exporter 后台 HTTP 服务器 (监听 9091 端口，避开 Prometheus 自身的 9090)
+    // 启动 Prometheus Exporter 后台 HTTP 服务器
     metrics_exporter_prometheus::PrometheusBuilder::new()
-        .with_http_listener(([0, 0, 0, 0], 9091))
+        .with_http_listener(CONFIG.metrics_addr)
         .install()
         .expect("Failed to install Prometheus recorder");
     init_command_metrics();
-    println!("监控模块启动，Prometheus 指标接口: http://0.0.0.0:9091/metrics");
+    println!("Prometheus 指标接口: http://{}/metrics", CONFIG.metrics_addr);
 
     // 启动一个后台任务，专门负责大屏里的“内存图表”
     tokio::spawn(async move {
@@ -81,60 +82,59 @@ pub async fn run() {
     let listener = TcpListener::bind(&CONFIG.server_addr).await.unwrap();
     println!("服务器启动，监听于 {}", CONFIG.server_addr);
 
+    let time_task = start_time_caching_task(infra_shutdown_tx.subscribe());
+
     //创建db
     let mut db = Db::new(&CONFIG.eviction_type);
-    // 模拟一个新的客户端连接进来
-    let client_addr = "192.168.1.10:54321".to_string();
-    let initial_state = ConnectionState {
-        selected_db: 0, // 默认连接到 1 号数据库
-        client_address: Some(client_addr),
-    };
-    CONN_STATE
-        .scope(initial_state, async {
-            match explain_execute_aofcommand(&CONFIG.aof_file_path, &mut db).await {
-                Err(e) => {
-                    panic!("aof 清理失败  {}", e)
-                }
-                _ => {
-                    println!("aof数据恢复成功")
-                }
-            }
-        })
-        .await;
-    // 恢复及文件尾修复完成后，才允许追加新的 AOF 记录。
-    let aof_task = tokio::spawn(aof_writer_task(rx, &CONFIG.aof_file_path));
-    //开始时间获取任务
-    let time_task = tokio::spawn(start_time_caching_task(infra_shutdown_tx.clone()));
-    /*
-     * db克隆代价很小
-     * 同时开启两个异步任务
-     * 1.过期时间检测淘汰
-     * 2.内存监听淘汰
-     * 都是定时任务执行到主线程结束
-     */
-    let eviction_ttl_task = tokio::spawn(db.clone().store.eviction_ttl(app_shutdown_tx.clone()));
-    //多层task包裹方案 比较合适
-    let eviction_memory_task: JoinHandle<Arc<Mutex<Vec<JoinHandle<()>>>>> = tokio::spawn(
-        db.clone()
-            .store
-            .eviction_memory(1024 * 1024 * 80, app_shutdown_tx.clone()),
-    );
+    let (replication, persistence_task, eviction_ttl_task, eviction_memory_task) =
+        if let Some(master_addr) = &CONFIG.replica_of {
+            drop(rx);
+            let replica = Replica::new(db.clone());
+            let task_replica = replica.clone();
+            let shutdown = app_shutdown_tx.subscribe();
+            let task = tokio::spawn(async move { task_replica.run(master_addr, shutdown).await });
+            (Replication::Replica(replica), task, None, None)
+        } else {
+            let initial_state = ConnectionState {
+                selected_db: 0,
+                client_address: None,
+            };
+            CONN_STATE
+                .scope(
+                    initial_state,
+                    explain_execute_aofcommand(&CONFIG.aof_file_path, &mut db),
+                )
+                .await
+                .expect("AOF 恢复失败");
+            println!("AOF 数据恢复成功");
 
-    // 如果配置了 replica_of，自动启动 Slave 与 Master 之间的实实时增量复制链路
-    if let Some(ref master_addr) = CONFIG.replica_of {
-        replication::slave::start_slave_replication(
-            master_addr.clone(),
-            db.clone(),
-            app_shutdown_tx.clone(),
-        )
-        .await;
-    }
+            let offset = tokio::fs::metadata(&CONFIG.aof_file_path)
+                .await
+                .expect("无法读取 AOF 文件大小")
+                .len();
+            let (primary, published) = Primary::new(CONFIG.aof_file_path.clone(), offset);
+            let aof_task = tokio::spawn(async move {
+                if let Err(error) = aof_writer_task(rx, &CONFIG.aof_file_path, Some(published)).await
+                {
+                    tracing::error!(%error, "AOF writer stopped");
+                }
+            });
+            let ttl = tokio::spawn(db.clone().store.eviction_ttl(app_shutdown_tx.clone()));
+            let memory = tokio::spawn(
+                db.clone()
+                    .store
+                    .eviction_memory(1024 * 1024 * 80, app_shutdown_tx.clone()),
+            );
+            (Replication::Primary(primary), aof_task, Some(ttl), Some(memory))
+        };
 
     // 启动分布式集群的“造反炸弹”心跳倒计时，维护 Raft 选举机制
     crate::replication::election::start_election_loop();
 
     let connection_content = Arc::new(ConnectionContent {
-        set_batcher: Some(crate::executor::set_batch::SetBatcher::new(&db, &aof_tx)),
+        set_batcher: matches!(replication, Replication::Primary(_))
+            .then(|| crate::executor::set_batch::SetBatcher::new(&db, &aof_tx)),
+        replication: Some(replication),
         aof_tx,
         shutdown_tx: app_shutdown_tx.clone(),
         lua_sender,
@@ -203,7 +203,7 @@ pub async fn run() {
         connect_task_vec
     });
     let shutdown = ShutDown {
-        aof_task,
+        persistence_task,
         time_task,
         eviction_ttl_task,
         eviction_memory_task,

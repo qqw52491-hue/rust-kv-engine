@@ -8,10 +8,10 @@ use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle; // 用广播来通知所有任务
 
 pub struct ShutDown {
-    pub aof_task: JoinHandle<()>,
+    pub persistence_task: JoinHandle<()>,
     pub time_task: JoinHandle<()>,
-    pub eviction_memory_task: JoinHandle<Arc<Mutex<Vec<JoinHandle<()>>>>>,
-    pub eviction_ttl_task: JoinHandle<()>,
+    pub eviction_memory_task: Option<JoinHandle<Arc<Mutex<Vec<JoinHandle<()>>>>>>,
+    pub eviction_ttl_task: Option<JoinHandle<()>>,
     pub connect_task: JoinHandle<Arc<Mutex<Vec<JoinHandle<()>>>>>,
     pub infra_shutdown_tx: Sender<()>,
 }
@@ -25,15 +25,16 @@ impl ShutDown {
         //等待数组内部的连接
         join_all(connect_handle_vec).await;
 
-        //淘汰算法的停止
-        let _ = self.eviction_ttl_task.await;
-        let eviction_memory = self.eviction_memory_task.await.unwrap();
-        let eviction_memory_vec = mem::take(&mut *eviction_memory.lock().await);
-        //等待数组内部的连接
-        join_all(eviction_memory_vec).await;
+        if let Some(task) = self.eviction_ttl_task {
+            let _ = task.await;
+        }
+        if let Some(task) = self.eviction_memory_task {
+            let eviction_memory = task.await.unwrap();
+            let handles = mem::take(&mut *eviction_memory.lock().await);
+            join_all(handles).await;
+        }
 
-        //aof缓存停止
-        let _ = self.aof_task.await;
+        let _ = self.persistence_task.await;
 
         //时间更新停止
         self.infra_shutdown_tx
