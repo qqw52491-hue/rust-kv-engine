@@ -1,6 +1,5 @@
 use bytes::Bytes;
 
-use itoa::Buffer;
 use tokio::sync::mpsc::Sender;
 
 use crate::error::Command;
@@ -10,6 +9,8 @@ mod json;
 mod list;
 mod string;
 mod zset;
+
+pub(crate) use string::append_set_record;
 
 pub trait AofEncoder {
     // encode_aof 方法現在接收 AofContent 作為參數！
@@ -109,15 +110,4 @@ impl AofEncoder for ExecCommand {
 pub struct AofContent<'a> {
     pub aof_tx: &'a Sender<Vec<u8>>,
     pub shutdown_tx: &'a tokio::sync::broadcast::Sender<()>,
-}
-
-//高效的int 转byte 方法
-pub fn parse_int_from_bytes(i: u64) -> Bytes {
-    let mut buffer = Buffer::new();
-
-    // 2. 将数字格式化到缓冲区中，返回一个指向缓冲区内容的 &str
-    let printed_str = buffer.format(i);
-
-    // 3. 从结果切片创建 Bytes (这里有一次复制，但避免了堆分配)
-    Bytes::copy_from_slice(printed_str.as_bytes())
 }

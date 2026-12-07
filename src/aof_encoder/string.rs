@@ -1,35 +1,58 @@
 use bytes::Bytes;
+use itoa::Buffer;
 
 use crate::{
-    aof_encoder::{AofContent, AofEncoder, parse_int_from_bytes},
+    aof_encoder::{AofContent, AofEncoder},
     error::{Expiration, Frame, MSetCommand, SetCommand},
     executor::calculate_expiration_timestamp_ms,
 };
 
+impl SetCommand {
+    pub(crate) fn aof_bytes(&self, expiration: Option<&Expiration>) -> Vec<u8> {
+        let mut output = Vec::with_capacity(self.key.len() + self.value.len() + 64);
+        append_set_record(&mut output, self.key.as_bytes(), &self.value, expiration);
+        output
+    }
+}
+
+pub(crate) fn append_set_record(
+    output: &mut Vec<u8>,
+    key: &[u8],
+    value: &[u8],
+    expiration: Option<&Expiration>,
+) {
+    output.extend_from_slice(if expiration.is_some() {
+        b"*5\r\n$3\r\nSET\r\n"
+    } else {
+        b"*3\r\n$3\r\nSET\r\n"
+    });
+    append_bulk(output, key);
+    append_bulk(output, value);
+    if let Some(expiration) = expiration {
+        let (option, timestamp): (&[u8], u64) = match expiration {
+            Expiration::EXAT(seconds) => (b"EXAT", *seconds),
+            Expiration::PXAT(ms) => (b"PXAT", *ms),
+            Expiration::EX(_) | Expiration::PX(_) => {
+                (b"PXAT", calculate_expiration_timestamp_ms(expiration))
+            }
+        };
+        append_bulk(output, option);
+        append_bulk(output, Buffer::new().format(timestamp).as_bytes());
+    }
+}
+
+fn append_bulk(output: &mut Vec<u8>, bytes: &[u8]) {
+    output.push(b'$');
+    output.extend_from_slice(Buffer::new().format(bytes.len()).as_bytes());
+    output.extend_from_slice(b"\r\n");
+    output.extend_from_slice(bytes);
+    output.extend_from_slice(b"\r\n");
+}
+
 impl AofEncoder for SetCommand {
-    async fn encode_aof<'a>(
-        &self,
-        // 2. 将这个生命周期 'ctx 应用到 CommandContext 的引用上
-        ctx: AofContent<'a>,
-    ) -> Result<(), String> {
-        let mut frame_vec = vec![crate::error::Frame::Bulk(Bytes::from_static(b"SET"))];
-        frame_vec.push(crate::error::Frame::Bulk(Bytes::copy_from_slice(
-            self.key.as_bytes(),
-        )));
-        frame_vec.push(crate::error::Frame::Bulk(Bytes::from(self.value.clone())));
-        if let Some(expiration) = &self.expiration {
-            let (option, timestamp): (&[u8], u64) = match expiration {
-                Expiration::EXAT(seconds) => (b"EXAT", *seconds),
-                Expiration::PXAT(ms) => (b"PXAT", *ms),
-                Expiration::EX(_) | Expiration::PX(_) => {
-                    (b"PXAT", calculate_expiration_timestamp_ms(expiration))
-                }
-            };
-            frame_vec.push(Frame::Bulk(Bytes::from_static(option)));
-            frame_vec.push(Frame::Bulk(parse_int_from_bytes(timestamp)));
-        }
+    async fn encode_aof<'a>(&self, ctx: AofContent<'a>) -> Result<(), String> {
         ctx.aof_tx
-            .send(Frame::Array(frame_vec).serialize())
+            .send(self.aof_bytes(self.expiration.as_ref()))
             .await
             .map_err(|e| format!("发送AOF消息失败: {}", e))
     }

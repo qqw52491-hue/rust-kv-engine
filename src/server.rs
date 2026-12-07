@@ -193,3 +193,56 @@ async fn write_all_vectored(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::EvictionType,
+        context::{CONN_STATE, ConnectionState},
+        executor::set_batch::SetBatcher,
+        lua::lua_work::LuaRouter,
+    };
+    use tokio::sync::{broadcast, mpsc};
+
+    #[tokio::test]
+    async fn pipeline_reads_follow_the_queued_sets_on_its_connection() {
+        let db = Db::new(&EvictionType::LRU);
+        let (aof_tx, mut logs) = mpsc::channel(2);
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let (_, receivce_lua) = flume::bounded(1);
+        let connection = Arc::new(ConnectionContent {
+            set_batcher: Some(SetBatcher::new(&db, &aof_tx)),
+            aof_tx,
+            shutdown_tx,
+            lua_sender: LuaRouter { senders: vec![] },
+            receivce_lua,
+        });
+        let first = b"*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$1\r\n1\r\n";
+        let second = b"*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$1\r\n2\r\n";
+        let get = b"*2\r\n$3\r\nGET\r\n$1\r\nx\r\n";
+        let mut requests = BytesMut::new();
+        for frame in [first.as_slice(), get, second, get] {
+            requests.extend_from_slice(frame);
+        }
+
+        let replies = CONN_STATE
+            .scope(
+                ConnectionState {
+                    selected_db: 0,
+                    client_address: None,
+                },
+                explain_execute_command(&mut requests, &db, &connection),
+            )
+            .await
+            .unwrap();
+
+        assert!(requests.is_empty());
+        assert_eq!(
+            replies.concat(),
+            b"+OK\r\n$1\r\n1\r\n+OK\r\n$1\r\n2\r\n"
+        );
+        assert_eq!(logs.try_recv().unwrap(), first);
+        assert_eq!(logs.try_recv().unwrap(), second);
+    }
+}

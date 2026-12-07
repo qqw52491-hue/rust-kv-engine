@@ -24,6 +24,7 @@ mod tests {
             db,
             connect_content: Arc::new(ConnectionContent {
                 aof_tx,
+                set_batcher: None,
                 shutdown_tx,
                 lua_sender,
                 receivce_lua,

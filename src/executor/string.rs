@@ -8,8 +8,9 @@ use crate::{
     error::{Command, Expiration, Frame, GetCommand, KvError, SetCommand},
     executor::{
         CommandContext, Executor, bytes_to_i64_fast, calculate_expiration_timestamp_ms,
-        parse_int_from_bytes,
+        parse_int_from_bytes, publish_aof,
     },
+    replication::master::broadcast_bytes_to_slaves,
     types::{Element, Value, ValueEntry},
 };
 
@@ -23,6 +24,27 @@ impl Executor for SetCommand {
         let value_obj = match bytes_to_i64_fast(&self.value) {
             Some(i) => ValueEntry::new(Value::Simple(Element::Int(i)), expires_at),
             None => ValueEntry::new(Value::Simple(Element::String(self.value.clone())), expires_at),
+        };
+
+        if self.condition.is_none()
+            && self.expiration.is_none()
+            && let CommandContext::Normal { connect_content, .. } = &ctx
+            && let Some(batcher) = &connect_content.set_batcher
+        {
+            let db_index = CONN_STATE.with(|state| state.selected_db);
+            batcher.submit(db_index, self, value_obj).await?;
+            return Ok(Frame::Simple("OK".into()));
+        }
+
+        // 回放沿用与内存写入相同的过期截止时间。
+        let expiration = match &self.expiration {
+            Some(Expiration::EXAT(seconds)) => Some(Expiration::EXAT(*seconds)),
+            _ => expires_at.map(Expiration::PXAT),
+        };
+        let aof = if let CommandContext::Normal { connect_content, .. } = &ctx {
+            Some((connect_content, self.aof_bytes(expiration.as_ref())))
+        } else {
+            None
         };
 
         {
@@ -46,18 +68,21 @@ impl Executor for SetCommand {
 
             map.insert(self.key.clone(), value_obj);
 
-            // 条件已经通过。回放直接应用这次写入，沿用内存中的过期截止时间。
-            let expiration = match &self.expiration {
-                Some(Expiration::EXAT(seconds)) => Some(Expiration::EXAT(*seconds)),
-                _ => expires_at.map(Expiration::PXAT),
-            };
-            ctx.send_aof(Command::Set(SetCommand {
-                key: self.key.clone(),
-                value: self.value.clone(),
-                expiration,
-                condition: None,
-            }))
-            .await;
+            // 写锁保持到入队结束，使同一分片的日志顺序与内存写入顺序一致。
+            if let Some((connect_content, bytes)) = aof {
+                match connect_content.aof_tx.reserve().await {
+                    Ok(permit) => publish_aof(permit, bytes),
+                    Err(_) => broadcast_bytes_to_slaves(bytes),
+                }
+            } else if matches!(&ctx, CommandContext::Lua { .. }) {
+                ctx.send_aof(Command::Set(SetCommand {
+                    key: self.key.clone(),
+                    value: self.value.clone(),
+                    expiration,
+                    condition: None,
+                }))
+                .await;
+            }
         };
 
         Ok(Frame::Simple("OK".to_string()))

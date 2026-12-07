@@ -240,6 +240,7 @@ mod tests {
         let (_, receivce_lua) = flume::bounded(1);
         let connection = Arc::new(ConnectionContent {
             aof_tx,
+            set_batcher: None,
             shutdown_tx,
             lua_sender: start_multi_lua_actor(1, 16),
             receivce_lua,
@@ -297,6 +298,81 @@ mod tests {
                 .expires_at;
             assert_eq!(recovered_expires_at, expires_at);
         }).await;
+    }
+
+    #[tokio::test]
+    async fn set_does_not_enqueue_prepared_records_for_failed_conditions() {
+        let (connection, mut rx) = test_connection();
+        let db = Db::new(&EvictionType::LRU);
+        let initial = ["SET", "existing", "old"];
+
+        CONN_STATE
+            .scope(connection_state(), async {
+                execute_command_normal(command(&initial), &db, &connection)
+                    .await
+                    .unwrap();
+
+                for args in [
+                    ["SET", "existing", "new", "NX"],
+                    ["SET", "missing", "new", "XX"],
+                ] {
+                    assert_eq!(
+                        execute_command_normal(command(&args), &db, &connection)
+                            .await
+                            .unwrap(),
+                        Frame::Null
+                    );
+                }
+
+                assert_eq!(rx.try_recv().unwrap(), command_frame(&initial).serialize());
+                assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn set_holds_its_shard_until_aof_enqueue() {
+        let (connection, mut rx) = test_connection();
+        let db = Db::new(&EvictionType::LRU);
+        let first = ["SET", "ordered-set", "first"];
+        let second = ["SET", "ordered-set", "second"];
+        let shard = MemoryCache::get_shard_index(&first[1]);
+        let lock = &db.store.store[0].message[shard];
+        let capacity = connection.aof_tx.max_capacity();
+        for _ in 0..capacity {
+            connection.aof_tx.try_send(Vec::new()).unwrap();
+        }
+
+        CONN_STATE
+            .scope(connection_state(), async {
+                let mut first_write =
+                    Box::pin(execute_command_normal(command(&first), &db, &connection));
+                assert!(futures::poll!(&mut first_write).is_pending());
+                assert!(lock.try_read().is_err());
+
+                let mut second_write =
+                    Box::pin(execute_command_normal(command(&second), &db, &connection));
+                assert!(futures::poll!(&mut second_write).is_pending());
+
+                for _ in 0..capacity {
+                    assert!(rx.try_recv().unwrap().is_empty());
+                }
+                let (first_reply, second_reply) =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        tokio::try_join!(first_write, second_write)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(first_reply, Frame::Simple("OK".into()));
+                assert_eq!(second_reply, Frame::Simple("OK".into()));
+
+                for args in [first, second] {
+                    assert_eq!(rx.try_recv().unwrap(), command_frame(&args).serialize());
+                }
+                assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            })
+            .await;
     }
 
     #[tokio::test]

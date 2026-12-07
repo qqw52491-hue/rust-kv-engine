@@ -114,6 +114,7 @@ fn create_dummy_connection_content(shutdown_tx: broadcast::Sender<()>) -> Arc<Co
     let lua_sender = crate::lua::lua_work::start_multi_lua_actor(1, 100);
     Arc::new(ConnectionContent {
         aof_tx,
+        set_batcher: None,
         shutdown_tx,
         lua_sender,
         receivce_lua: lua_rx,

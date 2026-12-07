@@ -7,6 +7,7 @@ use crate::{
     db::{Db, LockedDb},
     error::{Command, Frame, KvError},
     lua::lua_work::CURRENT_ENV,
+    replication::master::{REPLICATION_HUB, broadcast_bytes_to_slaves},
 };
 use std::sync::Arc;
 
@@ -62,6 +63,7 @@ pub mod json;
 pub mod list;
 #[cfg(test)]
 mod list_test;
+pub(crate) mod set_batch;
 mod string;
 pub mod zset;
 
@@ -109,6 +111,15 @@ impl CommandContext {
             let _ = connect_content.aof_tx.send(msg.clone()).await;
             crate::replication::master::broadcast_bytes_to_slaves(msg);
         }
+    }
+}
+
+fn publish_aof(permit: tokio::sync::mpsc::Permit<'_, Vec<u8>>, bytes: Vec<u8>) {
+    if REPLICATION_HUB.receiver_count() == 0 {
+        permit.send(bytes);
+    } else {
+        permit.send(bytes.clone());
+        broadcast_bytes_to_slaves(bytes);
     }
 }
 

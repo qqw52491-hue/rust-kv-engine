@@ -134,6 +134,7 @@ pub async fn run() {
     crate::replication::election::start_election_loop();
 
     let connection_content = Arc::new(ConnectionContent {
+        set_batcher: Some(crate::executor::set_batch::SetBatcher::new(&db, &aof_tx)),
         aof_tx,
         shutdown_tx: app_shutdown_tx.clone(),
         lua_sender,
