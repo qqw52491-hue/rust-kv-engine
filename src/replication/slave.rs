@@ -3,14 +3,15 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::task::JoinSet;
 
 use crate::config::CONFIG;
 use crate::context::{CONN_STATE, ConnectionState};
-use crate::core_aof::{AofReplay, MAX_AOF_FRAME_SIZE};
+use crate::core_aof::{AofReplay, MAX_AOF_FRAME_SIZE, ReplayEntry};
 use crate::core_execute::execute_command;
 use crate::core_explain::parse_frame;
 use crate::db::Db;
@@ -20,6 +21,14 @@ use super::journal::ReplicaJournal;
 use super::replay::ReplicaReplay;
 
 type ReplicationError = Box<dyn Error + Send + Sync>;
+
+const REPLICA_READ_SIZE: usize = 64 * 1024;
+const REPLICA_QUEUE_DEPTH: usize = 4;
+
+struct ReplicaBatch {
+    entries: Vec<ReplayEntry>,
+    bytes: Bytes,
+}
 
 #[derive(Clone)]
 pub(crate) struct Replica(Arc<RwLock<ReplicaData>>);
@@ -116,7 +125,7 @@ impl Replica {
         let (id, offset) = checkpoint
             .as_ref()
             .map_or_else(|| ("?".to_owned(), 0), |p| (p.id.clone(), p.offset));
-        let (mut socket, header) = tokio::select! {
+        let (socket, header) = tokio::select! {
             biased;
             error = wait_sync_failure(checkpoint) => {
                 self.0.write().await.invalidate();
@@ -157,13 +166,12 @@ impl Replica {
         let point = checkpoint
             .as_mut()
             .expect("PSYNC must establish a checkpoint");
-        let mut replay = AofReplay::default();
-        let mut batch = ReplicaReplay::new(CONFIG.num_shards);
-        let mut buf = BytesMut::with_capacity(64 * 1024);
-        let mut cursor = 0;
-        let mut entries = Vec::new();
+        let (decoded, mut batches) = mpsc::channel(REPLICA_QUEUE_DEPTH);
+        let mut reader = JoinSet::new();
+        reader.spawn(read_batches(socket, decoded));
+        let mut replay = ReplicaReplay::new(CONFIG.num_shards);
         loop {
-            let read = tokio::select! {
+            let next = tokio::select! {
                 biased;
                 error = point.journal.wait_sync_failure() => {
                     self.0.write().await.invalidate();
@@ -171,34 +179,22 @@ impl Replica {
                     return Err(error.into());
                 }
                 _ = shutdown.recv() => return Ok(()),
-                result = socket.read_buf(&mut buf) => result?,
+                batch = batches.recv() => batch,
             };
-            if read == 0 {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-            }
-
-            let mut committed = 0;
-            while let Some((frame, size)) = parse_frame(&buf[cursor..])? {
-                cursor += size;
-                if let Some(entry) = replay.push(Command::try_from(frame)?)? {
-                    entries.push(entry);
-                    committed = cursor;
-                }
-            }
-            if buf.len() - cursor >= MAX_AOF_FRAME_SIZE {
-                return Err(invalid_data("AOF frame exceeds the replay limit").into());
-            }
-            if committed == 0 {
-                continue;
-            }
+            let Some(mut batch) = next else {
+                // Replay all complete batches before reconnecting at the applied offset.
+                return reader
+                    .join_next()
+                    .await
+                    .expect("replica reader was spawned")?;
+            };
 
             let mut data = self.0.write().await;
-            let offset = point.offset + committed as u64;
+            let offset = point.offset + batch.bytes.len() as u64;
             let ready = offset >= point.ready_at;
             let result = async {
-                batch.apply(&mut entries, &data.db).await?;
-                // Persist the original stream only up to a complete command or EXEC.
-                point.journal.append(&buf[..committed], ready).await?;
+                replay.apply(&mut batch.entries, &data.db).await?;
+                point.journal.append(&batch.bytes, ready).await?;
                 Ok::<(), ReplicationError>(())
             }
             .await;
@@ -209,8 +205,46 @@ impl Replica {
             }
             point.offset = offset;
             data.ready = ready;
-            buf.advance(committed);
-            cursor -= committed;
+        }
+    }
+}
+
+async fn read_batches(
+    mut socket: BufReader<TcpStream>,
+    decoded: mpsc::Sender<ReplicaBatch>,
+) -> Result<(), ReplicationError> {
+    let mut replay = AofReplay::default();
+    let mut buf = BytesMut::with_capacity(REPLICA_READ_SIZE);
+    let mut cursor = 0;
+    loop {
+        let read = socket
+            .read_buf(&mut (&mut buf).limit(REPLICA_READ_SIZE))
+            .await?;
+        if read == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+
+        let mut committed = 0;
+        let mut entries = Vec::new();
+        while let Some((frame, size)) = parse_frame(&buf[cursor..])? {
+            cursor += size;
+            if let Some(entry) = replay.push(Command::try_from(frame)?)? {
+                entries.push(entry);
+                committed = cursor;
+            }
+        }
+        if buf.len() - cursor >= MAX_AOF_FRAME_SIZE {
+            return Err(invalid_data("AOF frame exceeds the replay limit").into());
+        }
+        if committed == 0 {
+            continue;
+        }
+
+        // Keep incomplete frames and transactions local, and forward the original AOF bytes.
+        let bytes = buf.split_to(committed).freeze();
+        cursor -= committed;
+        if decoded.send(ReplicaBatch { entries, bytes }).await.is_err() {
+            return Ok(());
         }
     }
 }

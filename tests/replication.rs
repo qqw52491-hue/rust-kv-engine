@@ -206,6 +206,42 @@ fn replica_replays_parallel_sets_in_order_around_a_transaction() {
 }
 
 #[test]
+fn replica_drains_complete_batches_before_resuming() {
+    let dir = TestDir::new();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port.local_addr().unwrap();
+    let aof = dir.0.join("replica.aof");
+    drop(port);
+    let _replica = Node::start(address, &aof, Some(upstream.local_addr().unwrap()));
+    let mut connection = accept_replica(&upstream, &resp(&["PSYNC", "?", "0"]));
+    connection.write_all(b"+FULLRESYNC history 0\r\n").unwrap();
+
+    let mut committed = resp(&["SET", "counter", "value"]).repeat(24_000);
+    committed.extend(resp(&["INCR", "visits"]));
+    let partial = [resp(&["MULTI"]), resp(&["INCR", "visits"])].concat();
+    connection.write_all(&committed).unwrap();
+    connection.write_all(&partial).unwrap();
+    drop(connection);
+
+    let offset = committed.len().to_string();
+    let mut connection = accept_replica(&upstream, &resp(&["PSYNC", "history", &offset]));
+    command(address, &["GET", "visits"], b"$1\r\n1\r\n");
+    assert_eq!(std::fs::read(replica_journal(&aof)).unwrap(), committed);
+
+    connection
+        .write_all(format!("+CONTINUE history {offset}\r\n").as_bytes())
+        .unwrap();
+    let backlog = [partial, resp(&["EXEC"]), resp(&["SET", "finished", "yes"])].concat();
+    connection.write_all(&backlog).unwrap();
+    wait_for(address, &["GET", "finished"], b"$3\r\nyes\r\n");
+    command(address, &["GET", "visits"], b"$1\r\n2\r\n");
+    committed.extend(backlog);
+    assert_eq!(std::fs::read(replica_journal(&aof)).unwrap(), committed);
+}
+
+#[test]
 fn replica_resumes_at_the_last_applied_aof_record() {
     let dir = TestDir::new();
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
