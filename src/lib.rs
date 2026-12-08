@@ -23,32 +23,67 @@ use crate::core_aof::{AofMessage, aof_writer_task, explain_execute_aofcommand};
 use crate::core_execute::init_command_metrics;
 use crate::core_time::start_time_caching_task;
 use crate::db::Db;
+use crate::db::eviction::GLOBAL_MEMORY;
 use crate::lua::lua_vm::init_lua_vm;
 use crate::lua::lua_work::start_multi_lua_actor;
+use crate::replication::journal::{install_promoted_aof, lock_aof, ready_path};
 use crate::replication::{Replication, master::Primary, slave::Replica};
 use crate::server::handle_connection;
 use crate::shutdown::{ShutDown, shutdown_listener};
 use mlua::Lua;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc::{self};
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
-use std::time::Duration;
-use crate::db::eviction::GLOBAL_MEMORY;
-use std::sync::atomic::Ordering;
 
 /*
   各种服务的编排和关联
 */
 pub async fn run() {
+    run_node(false).await.expect("KV 启动失败");
+}
+
+pub async fn run_promoted() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_node(true).await
+}
+
+async fn run_node(promote: bool) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let aof_path = &CONFIG.aof_file_path;
+    let _aof_lock =
+        lock_aof(aof_path).map_err(|error| format!("无法独占 AOF 路径 {aof_path}（{error}）"))?;
+    let promotion_source = if promote {
+        if CONFIG.replica_of.is_some() {
+            return Err("人工升主前请清空 REPLICA_OF".into());
+        }
+        let source = ready_path(aof_path);
+        match tokio::fs::metadata(&source).await {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(format!("升主路径 {source} 不是普通文件").into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(
+                    format!("没有可升主的从库 AOF，请先完成全量同步，预期文件 {source}").into(),
+                );
+            }
+            Err(error) => return Err(format!("无法读取从库 AOF {source}（{error}）").into()),
+        }
+        Some(source)
+    } else {
+        None
+    };
+
     // 启动 Prometheus Exporter 后台 HTTP 服务器
     metrics_exporter_prometheus::PrometheusBuilder::new()
         .with_http_listener(CONFIG.metrics_addr)
         .install()
         .expect("Failed to install Prometheus recorder");
     init_command_metrics();
-    println!("Prometheus 指标接口: http://{}/metrics", CONFIG.metrics_addr);
+    println!(
+        "Prometheus 指标接口: http://{}/metrics",
+        CONFIG.metrics_addr
+    );
 
     // 启动一个后台任务，专门负责大屏里的“内存图表”
     tokio::spawn(async move {
@@ -68,15 +103,6 @@ pub async fn run() {
     //地基停止 广播
     let (infra_shutdown_tx, _) = broadcast::channel::<()>(1);
 
-    // 创建一个容量为 lua_vm_pool_size 的“池”（通道）
-    let (lua_vm_sender, lua_vm_receiver) = flume::bounded::<Lua>(CONFIG.lua_vm_pool_size);
-
-    //初始化lua 环境条件
-    let (lua_runtime, _lua_handle) = init_lua_vm(lua_vm_sender).await;
-
-    //初始化并且直接获取sender
-    let lua_sender = start_multi_lua_actor(CONFIG.lua_worker_count, CONFIG.lua_queue_depth);
-
     tracing_subscriber::fmt::init();
     // 1. 绑定监听地址
     let listener = TcpListener::bind(&CONFIG.server_addr).await.unwrap();
@@ -89,7 +115,7 @@ pub async fn run() {
     let (replication, persistence_task, eviction_ttl_task, eviction_memory_task) =
         if let Some(master_addr) = &CONFIG.replica_of {
             drop(rx);
-            let replica = Replica::new(db.clone());
+            let replica = Replica::new();
             let task_replica = replica.clone();
             let shutdown = app_shutdown_tx.subscribe();
             let task = tokio::spawn(async move { task_replica.run(master_addr, shutdown).await });
@@ -102,11 +128,21 @@ pub async fn run() {
             CONN_STATE
                 .scope(
                     initial_state,
-                    explain_execute_aofcommand(&CONFIG.aof_file_path, &mut db),
+                    explain_execute_aofcommand(
+                        promotion_source.as_deref().unwrap_or(aof_path),
+                        &mut db,
+                    ),
                 )
                 .await
-                .expect("AOF 恢复失败");
+                .map_err(|error| format!("AOF 恢复失败（{error}）"))?;
             println!("AOF 数据恢复成功");
+
+            if let Some(source) = promotion_source {
+                install_promoted_aof(aof_path, &source)
+                    .await
+                    .map_err(|error| format!("安装升主后的 AOF 失败（{error}）"))?;
+                println!("人工升主成功，节点现在接受写入");
+            }
 
             let offset = tokio::fs::metadata(&CONFIG.aof_file_path)
                 .await
@@ -114,7 +150,8 @@ pub async fn run() {
                 .len();
             let (primary, published) = Primary::new(CONFIG.aof_file_path.clone(), offset);
             let aof_task = tokio::spawn(async move {
-                if let Err(error) = aof_writer_task(rx, &CONFIG.aof_file_path, Some(published)).await
+                if let Err(error) =
+                    aof_writer_task(rx, &CONFIG.aof_file_path, Some(published)).await
                 {
                     tracing::error!(%error, "AOF writer stopped");
                 }
@@ -125,8 +162,17 @@ pub async fn run() {
                     .store
                     .eviction_memory(1024 * 1024 * 80, app_shutdown_tx.clone()),
             );
-            (Replication::Primary(primary), aof_task, Some(ttl), Some(memory))
+            (
+                Replication::Primary(primary),
+                aof_task,
+                Some(ttl),
+                Some(memory),
+            )
         };
+
+    let (lua_vm_sender, lua_vm_receiver) = flume::bounded::<Lua>(CONFIG.lua_vm_pool_size);
+    let (lua_runtime, _lua_handle) = init_lua_vm(lua_vm_sender).await;
+    let lua_sender = start_multi_lua_actor(CONFIG.lua_worker_count, CONFIG.lua_queue_depth);
 
     // 启动分布式集群的“造反炸弹”心跳倒计时，维护 Raft 选举机制
     crate::replication::election::start_election_loop();
@@ -221,6 +267,7 @@ pub async fn run() {
     })
     .await
     .unwrap();
+    Ok(())
 }
 
 #[cfg(test)]

@@ -1,6 +1,19 @@
 #[tokio::main] // 这个宏将 main 函数标记为 Tokio 运行时入口点
 async fn main() {
-    kv::run().await
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        [] => kv::run().await,
+        [flag] if flag == "--promote" => {
+            if let Err(error) = kv::run_promoted().await {
+                eprintln!("人工升主失败（{error}）");
+                std::process::exit(1);
+            }
+        }
+        _ => {
+            eprintln!("用法: kv [--promote]");
+            std::process::exit(2);
+        }
+    }
 }
 // 1. 这是你的“正常”代码
 pub fn add(left: usize, right: usize) -> usize {

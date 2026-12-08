@@ -1,4 +1,5 @@
 pub mod election;
+pub(crate) mod journal;
 pub(crate) mod master;
 pub(crate) mod slave;
 

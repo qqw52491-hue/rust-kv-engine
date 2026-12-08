@@ -11,8 +11,13 @@ struct Node(Child);
 
 impl Node {
     fn start(address: SocketAddr, aof: &Path, primary: Option<SocketAddr>) -> Self {
+        Self::spawn(address, aof, primary, &[])
+    }
+
+    fn spawn(address: SocketAddr, aof: &Path, primary: Option<SocketAddr>, args: &[&str]) -> Self {
         Self(
             Command::new(env!("CARGO_BIN_EXE_kv"))
+                .args(args)
                 .env("SERVER_ADDR", address.to_string())
                 .env("METRICS_ADDR", "127.0.0.1:0")
                 .env("AOF_FILE_PATH", aof)
@@ -148,6 +153,10 @@ fn forward(upstream: &mut impl Read, replica: &mut TcpStream, expected: &[u8]) {
     replica.write_all(&bytes).unwrap();
 }
 
+fn replica_journal(aof: &Path) -> PathBuf {
+    aof.with_extension("aof.replica.aof")
+}
+
 #[test]
 fn replica_resumes_at_the_last_applied_aof_record() {
     let dir = TestDir::new();
@@ -233,6 +242,10 @@ fn replica_resumes_at_the_last_applied_aof_record() {
         &["MGET", "shared", "other"],
         b"*2\r\n$4\r\nmset\r\n$3\r\nold\r\n",
     );
+    assert_eq!(
+        std::fs::read(replica_journal(&replica_file)).unwrap(),
+        [initial.as_slice(), live.as_slice()].concat(),
+    );
     downstream.shutdown(Shutdown::Both).unwrap();
     drop(downstream);
     drop(stream);
@@ -303,4 +316,149 @@ fn replica_resumes_at_the_last_applied_aof_record() {
         &["MGET", "fresh", "shared"],
         b"*2\r\n$3\r\nnew\r\n$-1\r\n",
     );
+}
+
+#[test]
+fn replica_can_take_writes_after_a_crash_and_restart() {
+    let dir = TestDir::new();
+    let primary_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let replica_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary_addr = primary_port.local_addr().unwrap();
+    let replica_addr = replica_port.local_addr().unwrap();
+    let primary_file = dir.0.join("primary.aof");
+    let replica_file = dir.0.join("replica.aof");
+    // A node that used to be a primary may still have its old AOF in place.
+    let retired_aof = resp(&["SET", "retired", "old"]);
+    std::fs::write(&replica_file, &retired_aof).unwrap();
+
+    drop(primary_port);
+    let primary = Node::start(primary_addr, &primary_file, None);
+    wait_for(primary_addr, &["PING"], b"+PONG\r\n");
+    command(
+        primary_addr,
+        &["MSET", "counter", "3", "other", "before", "base", "seed"],
+        b"+OK\r\n",
+    );
+    drop(replica_port);
+    let replica = Node::start(replica_addr, &replica_file, Some(primary_addr));
+
+    let lua = "redis.call('SET', KEYS[1], '7'); redis.call('SET', KEYS[2], 'lua'); return 'ok'";
+    command(
+        primary_addr,
+        &["EVAL", lua, "2", "counter", "other"],
+        b"$2\r\nok\r\n",
+    );
+    wait_for(
+        replica_addr,
+        &["MGET", "counter", "other"],
+        b"*2\r\n$1\r\n7\r\n$3\r\nlua\r\n",
+    );
+
+    drop(primary);
+    drop(replica);
+    // Simulate a process crash that left a partial transaction in the local file.
+    let journal = replica_journal(&replica_file);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(journal)
+        .unwrap();
+    file.write_all(&resp(&["MULTI"])).unwrap();
+    file.write_all(&resp(&["SET", "torn", "incomplete"]))
+        .unwrap();
+    drop(file);
+    let primary_history = std::fs::read(&primary_file).unwrap();
+    let promoted = Node::spawn(replica_addr, &replica_file, None, &["--promote"]);
+    wait_for(
+        replica_addr,
+        &["MGET", "counter", "other", "base", "retired", "torn"],
+        b"*5\r\n$1\r\n7\r\n$3\r\nlua\r\n$4\r\nseed\r\n$-1\r\n$-1\r\n",
+    );
+    command(replica_addr, &["INCRBY", "counter", "2"], b":9\r\n");
+    command(replica_addr, &["SET", "after", "new"], b"+OK\r\n");
+    assert!(!replica_journal(&replica_file).exists());
+    let backup = std::fs::read_dir(&dir.0)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("replica.aof.before-promotion-")
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(backup.path()).unwrap(), retired_aof);
+
+    let rejoined = Node::start(primary_addr, &primary_file, Some(replica_addr));
+    wait_for(
+        primary_addr,
+        &["MGET", "counter", "other", "after"],
+        b"*3\r\n$1\r\n9\r\n$3\r\nlua\r\n$3\r\nnew\r\n",
+    );
+    command(
+        primary_addr,
+        &["SET", "after", "wrong"],
+        b"-READONLY replica accepts only reads\r\n",
+    );
+    assert_eq!(std::fs::read(&primary_file).unwrap(), primary_history);
+
+    drop(promoted);
+    let _restarted = Node::start(replica_addr, &replica_file, None);
+    wait_for(
+        replica_addr,
+        &["MGET", "counter", "other", "after"],
+        b"*3\r\n$1\r\n9\r\n$3\r\nlua\r\n$3\r\nnew\r\n",
+    );
+    command(replica_addr, &["INCR", "counter"], b":10\r\n");
+    wait_for(primary_addr, &["GET", "counter"], b"$2\r\n10\r\n");
+    drop(rejoined);
+}
+
+#[test]
+fn promotion_refuses_an_incomplete_initial_sync() {
+    let dir = TestDir::new();
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let replica_port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let replica_addr = replica_port.local_addr().unwrap();
+    let replica_file = dir.0.join("replica.aof");
+    let old_aof = resp(&["SET", "old", "data"]);
+    std::fs::write(&replica_file, &old_aof).unwrap();
+
+    drop(replica_port);
+    let replica = Node::start(
+        replica_addr,
+        &replica_file,
+        Some(proxy.local_addr().unwrap()),
+    );
+    let mut stream = accept_replica(&proxy, &resp(&["PSYNC", "?", "0"]));
+    let partial = resp(&["SET", "partial", "value"]);
+    stream
+        .write_all(format!("+FULLRESYNC history {}\r\n", partial.len() + 100).as_bytes())
+        .unwrap();
+    stream.write_all(&partial).unwrap();
+    let staging_file = replica_file.with_extension("aof.syncing.aof");
+    let deadline = Instant::now() + TIMEOUT;
+    while std::fs::read(&staging_file).ok().as_deref() != Some(&partial[..]) {
+        assert!(
+            Instant::now() < deadline,
+            "replica did not record the partial sync"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    drop(replica);
+    assert!(!replica_journal(&replica_file).exists());
+    let mut rejected = Node::spawn(replica_addr, &replica_file, None, &["--promote"]);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Some(status) = rejected.0.try_wait().unwrap() {
+            assert!(!status.success());
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "promotion did not reject the partial sync"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read(&replica_file).unwrap(), old_aof);
 }

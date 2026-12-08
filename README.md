@@ -82,10 +82,23 @@ SERVER_ADDR=127.0.0.1:6380 METRICS_ADDR=127.0.0.1:9091 AOF_FILE_PATH=primary.aof
 ```
 
 ```sh
-SERVER_ADDR=127.0.0.1:6381 METRICS_ADDR=127.0.0.1:9092 REPLICA_OF=127.0.0.1:6380 ./target/release/kv
+SERVER_ADDR=127.0.0.1:6381 METRICS_ADDR=127.0.0.1:9092 AOF_FILE_PATH=replica.aof REPLICA_OF=127.0.0.1:6380 ./target/release/kv
 ```
 
 写入走主库，从库提供异步只读访问。首次连接时从库回放主库当前的 AOF。短暂断线时从库可继续提供已同步的数据，重连后从最后一条已完整回放的记录接着读。Lua 的一组写入在从库一起生效。主库进程更换或从库重启时，从库重新回放主库的 AOF。
+
+### 主库故障后人工切换
+
+1. 确认旧主库已停止或已隔离写流量，避免两台节点同时接写。
+2. 停止从库进程，在同一台机器沿用从库的 `AOF_FILE_PATH`，清空 `REPLICA_OF`，加 `--promote` 启动。
+
+   ```sh
+   SERVER_ADDR=127.0.0.1:6381 METRICS_ADDR=127.0.0.1:9092 AOF_FILE_PATH=replica.aof REPLICA_OF= ./target/release/kv --promote
+   ```
+
+3. 将客户端写流量切到新主库 `127.0.0.1:6381`。新主库之后正常重启时沿用该 AOF，并保持 `REPLICA_OF` 为空。旧节点恢复后可以把 `REPLICA_OF` 指向新主库，以从库身份重新加入。
+
+从库只有在至少完成本轮全量同步后才能升主。升主会回放从库已保存的完整记录，再用同一份 AOF 追加新写入。复制是异步的，旧主库故障前已回复成功但还没同步到从库的写入可能丢失。升主不会合并两台机器各自的写入。
 
 这版依赖主库保留完整 AOF。内存压力触发的淘汰当前没有写入 AOF。复制连接未配置认证，请在本机或可信网络内使用。
 

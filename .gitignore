@@ -1,4 +1,5 @@
 *.aof
+*.aof.lock
 *.rdb
 *.log
 
