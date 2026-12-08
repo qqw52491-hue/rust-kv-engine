@@ -158,7 +158,7 @@ fn replica_journal(aof: &Path) -> PathBuf {
 }
 
 #[test]
-fn replica_batches_sets_in_key_order_on_each_side_of_a_transaction() {
+fn replica_replays_parallel_sets_in_order_around_a_transaction() {
     let dir = TestDir::new();
     let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
     upstream.set_nonblocking(true).unwrap();
@@ -184,8 +184,10 @@ fn replica_batches_sets_in_key_order_on_each_side_of_a_transaction() {
     for record in [
         resp(&["MULTI"]),
         resp(&["SET", "counter", "40"]),
+        resp(&["INCR", &other_shard]),
         resp(&["DEL", "removed"]),
         resp(&["EXEC"]),
+        resp(&["SET", "counter", "50"]),
         resp(&["INCRBY", "counter", "2"]),
         resp(&["SET", "expired", "value", "PXAT", "1"]),
         resp(&["SET", "finished", "yes"]),
@@ -198,7 +200,7 @@ fn replica_batches_sets_in_key_order_on_each_side_of_a_transaction() {
     command(
         address,
         &["MGET", "counter", &other_shard, "removed", "expired"],
-        b"*4\r\n$2\r\n42\r\n$2\r\n11\r\n$-1\r\n$-1\r\n",
+        b"*4\r\n$2\r\n52\r\n$2\r\n12\r\n$-1\r\n$-1\r\n",
     );
     assert_eq!(std::fs::read(replica_journal(&aof)).unwrap(), bytes);
 }
