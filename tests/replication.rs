@@ -158,6 +158,52 @@ fn replica_journal(aof: &Path) -> PathBuf {
 }
 
 #[test]
+fn replica_batches_sets_in_key_order_on_each_side_of_a_transaction() {
+    let dir = TestDir::new();
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    upstream.set_nonblocking(true).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = port.local_addr().unwrap();
+    let aof = dir.0.join("replica.aof");
+    drop(port);
+    let _replica = Node::start(address, &aof, Some(upstream.local_addr().unwrap()));
+    let mut connection = accept_replica(&upstream, &resp(&["PSYNC", "?", "0"]));
+    connection.write_all(b"+FULLRESYNC history 0\r\n").unwrap();
+
+    let other_shard = (0..)
+        .map(|index| format!("other-{index}"))
+        .find(|key| fxhash::hash(key) % 4 != fxhash::hash("counter") % 4)
+        .unwrap();
+    let mut bytes = Vec::new();
+    for value in 0..12 {
+        let value = value.to_string();
+        bytes.extend(resp(&["SET", "counter", &value]));
+        bytes.extend(resp(&["SET", &other_shard, &value]));
+        bytes.extend(resp(&["SET", "removed", &value]));
+    }
+    for record in [
+        resp(&["MULTI"]),
+        resp(&["SET", "counter", "40"]),
+        resp(&["DEL", "removed"]),
+        resp(&["EXEC"]),
+        resp(&["INCRBY", "counter", "2"]),
+        resp(&["SET", "expired", "value", "PXAT", "1"]),
+        resp(&["SET", "finished", "yes"]),
+    ] {
+        bytes.extend(record);
+    }
+    connection.write_all(&bytes).unwrap();
+
+    wait_for(address, &["GET", "finished"], b"$3\r\nyes\r\n");
+    command(
+        address,
+        &["MGET", "counter", &other_shard, "removed", "expired"],
+        b"*4\r\n$2\r\n42\r\n$2\r\n11\r\n$-1\r\n$-1\r\n",
+    );
+    assert_eq!(std::fs::read(replica_journal(&aof)).unwrap(), bytes);
+}
+
+#[test]
 fn replica_resumes_at_the_last_applied_aof_record() {
     let dir = TestDir::new();
     let proxy = TcpListener::bind("127.0.0.1:0").unwrap();

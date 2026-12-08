@@ -17,6 +17,7 @@ use crate::db::Db;
 use crate::error::{Command, Frame, KvError};
 
 use super::journal::ReplicaJournal;
+use super::replay::ReplicaReplay;
 
 type ReplicationError = Box<dyn Error + Send + Sync>;
 
@@ -135,6 +136,7 @@ impl Replica {
             .as_mut()
             .expect("PSYNC must establish a checkpoint");
         let mut replay = AofReplay::default();
+        let mut batch = ReplicaReplay::new(CONFIG.num_shards);
         let mut buf = BytesMut::with_capacity(64 * 1024);
         let mut cursor = 0;
         let mut entries = Vec::new();
@@ -174,9 +176,7 @@ impl Replica {
             let offset = point.offset + committed as u64;
             let ready = offset >= point.ready_at;
             let result = async {
-                for entry in entries.drain(..) {
-                    entry.apply(&data.db).await?;
-                }
+                batch.apply(&mut entries, &data.db).await?;
                 // Persist the original stream only up to a complete command or EXEC.
                 point.journal.append(&buf[..committed], ready).await?;
                 Ok::<(), ReplicationError>(())

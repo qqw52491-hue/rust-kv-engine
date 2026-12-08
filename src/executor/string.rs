@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use bytes::Bytes;
 
 use crate::{
@@ -14,17 +16,23 @@ use crate::{
 
 use super::keyspace::WriteShards;
 
+impl SetCommand {
+    pub(crate) fn value_entry(value: Cow<'_, Bytes>, expires_at: Option<u64>) -> ValueEntry {
+        let element = match bytes_to_i64_fast(&value) {
+            Some(integer) => Element::Int(integer),
+            None => Element::String(value.into_owned()),
+        };
+        ValueEntry::new(Value::Simple(element), expires_at)
+    }
+}
+
 impl Executor for SetCommand {
     async fn execute(&self, ctx: CommandContext) -> Result<Frame, KvError> {
         let expires_at = self
             .expiration
             .as_ref()
             .map(calculate_expiration_timestamp_ms);
-        //再这里创建value
-        let value_obj = match bytes_to_i64_fast(&self.value) {
-            Some(i) => ValueEntry::new(Value::Simple(Element::Int(i)), expires_at),
-            None => ValueEntry::new(Value::Simple(Element::String(self.value.clone())), expires_at),
-        };
+        let value_obj = Self::value_entry(Cow::Borrowed(&self.value), expires_at);
 
         if self.condition.is_none()
             && self.expiration.is_none()

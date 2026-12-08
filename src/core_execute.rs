@@ -12,6 +12,14 @@ pub fn init_command_metrics() {
     COMMANDS_TOTAL.get_or_init(|| metrics::counter!("kv_commands_total"));
 }
 
+pub(crate) fn record_commands(count: u64) {
+    if let Some(counter) = COMMANDS_TOTAL.get() {
+        counter.increment(count);
+    } else {
+        metrics::counter!("kv_commands_total").increment(count);
+    }
+}
+
 // 假定：Command: Clone
 pub async fn execute_command(command: Command, db: &Db) -> Result<Frame, KvError> {
     let ctx = CommandContext::Recovery { db: db.clone() };
@@ -28,11 +36,7 @@ macro_rules! delegate_execute {
 
 impl Executor for Command {
     async fn execute(&self, ctx: CommandContext) -> Result<Frame, KvError> {
-        if let Some(counter) = COMMANDS_TOTAL.get() {
-            counter.increment(1);
-        } else {
-            metrics::counter!("kv_commands_total").increment(1);
-        }
+        record_commands(1);
 
         delegate_execute!(
             self,
