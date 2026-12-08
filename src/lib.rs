@@ -1,4 +1,5 @@
 mod aof_encoder;
+mod aof_sync;
 mod config;
 mod context;
 mod core_aof;

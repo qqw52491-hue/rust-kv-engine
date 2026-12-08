@@ -6,6 +6,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::{mpsc::Receiver, watch};
 
 use crate::Db;
+use crate::aof_sync::AofSync;
 use crate::config::{AofFsync, CONFIG};
 use crate::core_execute::execute_command;
 use crate::core_explain::parse_frame;
@@ -28,10 +29,12 @@ pub(crate) async fn aof_writer_task(
     );
     let mut offset = file.get_ref().metadata().await?.len();
     let mut buffer: Vec<AofMessage> = Vec::with_capacity(5000);
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut sync = AofSync::start(file.get_ref()).await?;
 
     loop {
         tokio::select! {
+            biased;
+            error = sync.wait_failure() => return Err(error),
             msg_opt = rx.recv() => {
                 let Some(first_msg) = msg_opt else {
                     break;
@@ -58,15 +61,10 @@ pub(crate) async fn aof_writer_task(
                 }
                 buffer.clear();
             }
-            _ = interval.tick() => {
-                if CONFIG.aof_fsync == AofFsync::EverySec {
-                    file.get_ref().sync_data().await?;
-                }
-            }
         }
     }
 
-    file.get_ref().sync_data().await?;
+    sync.finish(file.get_ref()).await?;
     println!("AOF 任务已安全退出，停机前数据已同步到磁盘。");
     Ok(())
 }

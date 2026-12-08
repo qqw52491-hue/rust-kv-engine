@@ -8,7 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::{RwLock, broadcast};
 
-use crate::config::{AofFsync, CONFIG};
+use crate::config::CONFIG;
 use crate::context::{CONN_STATE, ConnectionState};
 use crate::core_aof::{AofReplay, MAX_AOF_FRAME_SIZE};
 use crate::core_execute::execute_command;
@@ -27,6 +27,13 @@ pub(crate) struct Replica(Arc<RwLock<ReplicaData>>);
 struct ReplicaData {
     db: Db,
     ready: bool,
+}
+
+impl ReplicaData {
+    fn invalidate(&mut self) {
+        self.ready = false;
+        self.db = Db::new(&CONFIG.eviction_type);
+    }
 }
 
 struct Checkpoint {
@@ -81,15 +88,21 @@ impl Replica {
                         Ok(()) => break,
                         Err(error) => tracing::warn!(%address, %error, "replica disconnected"),
                     }
-                    if CONFIG.aof_fsync == AofFsync::EverySec {
-                        sync_journal(&checkpoint).await;
-                    }
                     tokio::select! {
+                        error = wait_sync_failure(&mut checkpoint) => {
+                            self.0.write().await.invalidate();
+                            checkpoint = None;
+                            tracing::error!(%error, "failed to sync replica AOF");
+                        }
                         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                         _ = shutdown.recv() => break,
                     }
                 }
-                sync_journal(&checkpoint).await;
+                if let Some(point) = checkpoint
+                    && let Err(error) = point.journal.finish().await
+                {
+                    tracing::error!(%error, "failed to sync replica AOF at shutdown");
+                }
             })
             .await;
     }
@@ -100,8 +113,17 @@ impl Replica {
         checkpoint: &mut Option<Checkpoint>,
         shutdown: &mut broadcast::Receiver<()>,
     ) -> Result<(), ReplicationError> {
+        let (id, offset) = checkpoint
+            .as_ref()
+            .map_or_else(|| ("?".to_owned(), 0), |p| (p.id.clone(), p.offset));
         let (mut socket, header) = tokio::select! {
-            result = connect_upstream(address, checkpoint.as_ref()) => result?,
+            biased;
+            error = wait_sync_failure(checkpoint) => {
+                self.0.write().await.invalidate();
+                *checkpoint = None;
+                return Err(error.into());
+            }
+            result = connect_upstream(address, id, offset) => result?,
             _ = shutdown.recv() => return Ok(()),
         };
         let (status, id, offset) = parse_status(&header)?;
@@ -109,7 +131,7 @@ impl Replica {
             "+FULLRESYNC" => {
                 let mut data = self.0.write().await;
                 if checkpoint.take().is_some() {
-                    data.db = Db::new(&CONFIG.eviction_type);
+                    data.invalidate();
                 }
                 data.ready = false;
                 let mut journal = ReplicaJournal::begin().await?;
@@ -140,18 +162,16 @@ impl Replica {
         let mut buf = BytesMut::with_capacity(64 * 1024);
         let mut cursor = 0;
         let mut entries = Vec::new();
-        let sync_period = Duration::from_secs(1);
-        let mut fsync =
-            tokio::time::interval_at(tokio::time::Instant::now() + sync_period, sync_period);
-        fsync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let read = tokio::select! {
-                result = socket.read_buf(&mut buf) => result?,
-                _ = fsync.tick(), if CONFIG.aof_fsync == AofFsync::EverySec => {
-                    point.journal.sync().await?;
-                    continue;
+                biased;
+                error = point.journal.wait_sync_failure() => {
+                    self.0.write().await.invalidate();
+                    *checkpoint = None;
+                    return Err(error.into());
                 }
                 _ = shutdown.recv() => return Ok(()),
+                result = socket.read_buf(&mut buf) => result?,
             };
             if read == 0 {
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
@@ -183,8 +203,7 @@ impl Replica {
             }
             .await;
             if let Err(error) = result {
-                data.ready = false;
-                data.db = Db::new(&CONFIG.eviction_type);
+                data.invalidate();
                 *checkpoint = None;
                 return Err(error);
             }
@@ -198,15 +217,15 @@ impl Replica {
 
 async fn connect_upstream(
     address: &str,
-    checkpoint: Option<&Checkpoint>,
+    id: String,
+    offset: u64,
 ) -> io::Result<(BufReader<TcpStream>, String)> {
     let socket = TcpStream::connect(address).await?;
     socket.set_nodelay(true)?;
     let mut socket = BufReader::new(socket);
-    let (id, offset) = checkpoint.map_or(("?", 0), |point| (point.id.as_str(), point.offset));
     let request = Frame::Array(vec![
         Frame::Bulk(Bytes::from_static(b"PSYNC")),
-        Frame::Bulk(Bytes::copy_from_slice(id.as_bytes())),
+        Frame::Bulk(Bytes::from(id)),
         Frame::Bulk(Bytes::from(offset.to_string())),
     ]);
     socket.write_all(&request.serialize()).await?;
@@ -217,11 +236,10 @@ async fn connect_upstream(
     Ok((socket, header))
 }
 
-async fn sync_journal(checkpoint: &Option<Checkpoint>) {
-    if let Some(point) = checkpoint
-        && let Err(error) = point.journal.sync().await
-    {
-        tracing::error!(%error, "failed to sync replica AOF");
+async fn wait_sync_failure(checkpoint: &mut Option<Checkpoint>) -> io::Error {
+    match checkpoint {
+        Some(point) => point.journal.wait_sync_failure().await,
+        None => std::future::pending().await,
     }
 }
 

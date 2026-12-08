@@ -4,6 +4,7 @@ use std::path::Path;
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::AsyncWriteExt;
 
+use crate::aof_sync::AofSync;
 use crate::config::{AofFsync, CONFIG};
 
 pub(crate) fn lock_aof(path: &str) -> io::Result<std::fs::File> {
@@ -28,25 +29,28 @@ fn syncing_path(path: &str) -> String {
 pub(crate) struct ReplicaJournal {
     file: File,
     published: bool,
+    sync: AofSync,
 }
 
 impl ReplicaJournal {
     pub(crate) async fn begin() -> io::Result<Self> {
         let path = &CONFIG.aof_file_path;
-        match fs::remove_file(ready_path(path)).await {
-            Ok(()) => sync_directory(path).await?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+        if remove_if_exists(&ready_path(path)).await? {
+            sync_directory(path).await?;
         }
+        let staging = syncing_path(path);
+        // An abandoned journal may still have an in-flight sync on its old inode.
+        remove_if_exists(&staging).await?;
         let file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
-            .open(syncing_path(path))
+            .create_new(true)
+            .open(staging)
             .await?;
+        let sync = AofSync::start(&file).await?;
         Ok(Self {
             file,
             published: false,
+            sync,
         })
     }
 
@@ -57,19 +61,31 @@ impl ReplicaJournal {
         }
 
         if !self.published && ready {
-            self.file.sync_all().await?;
+            self.sync.sync_all(&self.file).await?;
             let path = &CONFIG.aof_file_path;
             fs::rename(syncing_path(path), ready_path(path)).await?;
             sync_directory(path).await?;
             self.published = true;
         } else if !bytes.is_empty() && CONFIG.aof_fsync == AofFsync::Always {
-            self.sync().await?;
+            self.file.sync_data().await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn sync(&self) -> io::Result<()> {
-        self.file.sync_data().await
+    pub(crate) async fn wait_sync_failure(&mut self) -> io::Error {
+        self.sync.wait_failure().await
+    }
+
+    pub(crate) async fn finish(self) -> io::Result<()> {
+        self.sync.finish(&self.file).await
+    }
+}
+
+async fn remove_if_exists(path: &str) -> io::Result<bool> {
+    match fs::remove_file(path).await {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
