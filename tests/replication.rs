@@ -242,6 +242,10 @@ fn replica_resumes_at_the_last_applied_aof_record() {
     let offline_mset = ["MSET", "other", "latest", "second", "also"];
     command(primary_addr, &offline_set, b"+OK\r\n");
     command(primary_addr, &offline_mset, b"+OK\r\n");
+    let offline_incr = ["INCRBY", "visits", "5"];
+    let offline_del = ["DEL", "second", "absent", "second"];
+    command(primary_addr, &offline_incr, b":5\r\n");
+    command(primary_addr, &offline_del, b":1\r\n");
     command(replica_addr, &["GET", "offline"], b"$-1\r\n");
 
     let offset = (initial.len() + live.len()).to_string();
@@ -256,14 +260,18 @@ fn replica_resumes_at_the_last_applied_aof_record() {
         resp(&["EXEC"]),
         resp(&offline_set),
         resp(&offline_mset),
+        resp(&["SET", "visits", "5"]),
+        resp(&offline_del),
     ]
     .concat();
     forward(&mut stream, &mut downstream, &backlog);
     wait_for(
         replica_addr,
-        &["MGET", "shared", "other", "offline", "second"],
-        b"*4\r\n$8\r\nmset-lua\r\n$6\r\nlatest\r\n$3\r\nyes\r\n$4\r\nalso\r\n",
+        &["MGET", "shared", "other", "offline", "second", "visits"],
+        b"*5\r\n$8\r\nmset-lua\r\n$6\r\nlatest\r\n$3\r\nyes\r\n$-1\r\n$1\r\n5\r\n",
     );
+    command(replica_addr, &["TTL", "second"], b":-2\r\n");
+    command(replica_addr, &["TTL", "visits"], b":-1\r\n");
 
     let after = ["SET", "shared", "after"];
     command(primary_addr, &after, b"+OK\r\n");

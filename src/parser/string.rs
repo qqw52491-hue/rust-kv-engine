@@ -37,11 +37,14 @@ impl Parser for SetCommand {
                 }
                 Frame::Bulk(ref bytes) if bytes.eq_ignore_ascii_case(b"PXAT") => {
                     if let Some(time_frame) = itor.next() {
-                        let time = extract_bulk_integer(Some(time_frame))?;
-                        if time <= 0 {
+                        // AOF records preserve the full absolute deadline used by the store.
+                        let time = extract_bulk_string(Some(time_frame))?
+                            .parse::<u64>()
+                            .map_err(|_| KvError::ProtocolError("PXAT 需要有效的时间戳".into()))?;
+                        if time == 0 {
                             return Err(KvError::ProtocolError("PXAT 过期时间必须大于 0".into()));
                         }
-                        expiration = Some(Expiration::PXAT(time as u64));
+                        expiration = Some(Expiration::PXAT(time));
                     } else {
                         return Err(KvError::ProtocolError("PXAT 需要一个时间参数".into()));
                     }

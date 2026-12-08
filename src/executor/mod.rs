@@ -58,6 +58,7 @@ macro_rules! get_read_lock {
 
 mod common;
 pub mod hash;
+mod keyspace;
 pub mod json;
 pub mod list;
 #[cfg(test)]

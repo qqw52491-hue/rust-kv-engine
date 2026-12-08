@@ -1,10 +1,9 @@
-use std::collections::HashMap;
-
 use bytes::Bytes;
 
 use crate::{
     context::CONN_STATE,
     db::eviction::{MemoryCache, traits::KvOperator},
+    domain::command::IncrByCommand,
     error::{Command, Expiration, Frame, GetCommand, KvError, SetCommand},
     executor::{
         CommandContext, Executor, bytes_to_i64_fast, calculate_expiration_timestamp_ms,
@@ -12,6 +11,8 @@ use crate::{
     },
     types::{Element, Value, ValueEntry},
 };
+
+use super::keyspace::WriteShards;
 
 impl Executor for SetCommand {
     async fn execute(&self, ctx: CommandContext) -> Result<Frame, KvError> {
@@ -94,6 +95,68 @@ impl Executor for SetCommand {
     }
 }
 
+impl Executor for IncrByCommand {
+    async fn execute(&self, ctx: CommandContext) -> Result<Frame, KvError> {
+        let fail = |message: &str| {
+            if matches!(&ctx, CommandContext::Normal { .. }) {
+                Ok(Frame::Error(message.into()))
+            } else {
+                Err(KvError::ProtocolError(message.into()))
+            }
+        };
+        let mut own_lock;
+        let mut sessions_guard;
+        let shard = get_write_lock!(ctx, &self.key, own_lock, sessions_guard);
+        let (value, expires_at) = match shard.select(&self.key) {
+            Some(entry) => {
+                let value = match &entry.data {
+                    Value::Simple(Element::Int(value)) => *value,
+                    Value::Simple(Element::String(value)) => match bytes_to_i64_fast(value) {
+                        Some(value) => value,
+                        None => return fail("ERR value is not an integer or out of range"),
+                    },
+                    _ => {
+                        return fail("WRONGTYPE Operation against a key holding the wrong kind of value");
+                    }
+                };
+                (value, entry.expires_at)
+            }
+            None => (0, None),
+        };
+        let Some(value) = value.checked_add(self.delta) else {
+            return fail("ERR increment or decrement would overflow");
+        };
+
+        // Log the resulting value and its original deadline so recovery is independent of replay time.
+        let record = SetCommand {
+            key: self.key.clone(),
+            value: parse_int_from_bytes(value),
+            expiration: expires_at.map(Expiration::PXAT),
+            condition: None,
+        };
+        let aof = if let CommandContext::Normal { connect_content, .. } = &ctx {
+            let permit = connect_content
+                .aof_tx
+                .reserve()
+                .await
+                .map_err(|_| KvError::ProtocolError("AOF 写入队列已关闭".into()))?;
+            Some((permit, record.aof_bytes(record.expiration.as_ref())))
+        } else {
+            None
+        };
+        shard.insert(
+            self.key.clone(),
+            ValueEntry::new(Value::Simple(Element::Int(value)), expires_at),
+        );
+        if let Some((permit, bytes)) = aof {
+            permit.send(bytes);
+        } else if matches!(&ctx, CommandContext::Lua { .. }) {
+            ctx.write_aof(Command::Set(record)).await?;
+        }
+        Ok(Frame::Integer(value))
+    }
+}
+
 impl Executor for GetCommand {
     async fn execute(&self, ctx: CommandContext) -> Result<Frame, KvError> {
         let mut own_lock;
@@ -128,33 +191,9 @@ impl Executor for MSetCommand {
                 )
             })
             .collect();
-        let mut shard_indices: Vec<_> = writes.iter().map(|(shard, _, _)| *shard).collect();
-        shard_indices.sort_unstable();
-        shard_indices.dedup();
-
-        let mut owned_shards;
-        let mut lua_shards;
-        let shards = match &ctx {
-            CommandContext::Normal { db, .. } | CommandContext::Recovery { db } => {
-                let db_index = CONN_STATE.with(|state| state.selected_db);
-                owned_shards = HashMap::with_capacity(shard_indices.len());
-                for shard in shard_indices {
-                    owned_shards.insert(shard, db.store.get_lock_write(db_index, shard).await);
-                }
-                &mut owned_shards
-            }
-            CommandContext::Lua { lua_sessions } => {
-                lua_shards = lua_sessions.lock().await;
-                for shard in shard_indices {
-                    if !lua_shards.contains_key(&shard) {
-                        return Err(KvError::ProtocolError(format!(
-                            "脚本访问了未在 KEYS 中声明的 key（shard {shard}）"
-                        )));
-                    }
-                }
-                &mut *lua_shards
-            }
-        };
+        let indices = writes.iter().map(|(shard, _, _)| *shard).collect();
+        let mut locks = WriteShards::lock(&ctx, indices).await?;
+        let shards = locks.map();
 
         // 先预留 AOF 队列容量，再同步写入并入队，最后才释放分片锁。
         let aof = if let CommandContext::Normal { connect_content, .. } = &ctx {

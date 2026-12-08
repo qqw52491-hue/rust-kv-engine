@@ -8,6 +8,9 @@ use std::sync::Arc;
 pub enum Command {
     Set(SetCommand),
     Get(GetCommand),
+    Del(DelCommand),
+    Ttl(TtlCommand),
+    IncrBy(IncrByCommand),
     Ping(PingCommand),
     Unimplement(UnimplementCommand),
     EvalCommand(EvalCommand),
@@ -56,6 +59,22 @@ pub struct MGetCommand {
 #[derive(Debug, Clone)]
 pub struct GetCommand {
     pub key: Arc<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DelCommand {
+    pub keys: Vec<Arc<String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TtlCommand {
+    pub key: Arc<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncrByCommand {
+    pub key: Arc<String>,
+    pub delta: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +217,9 @@ impl Command {
         match self {
             Command::Set(c) => LockSpec::Write(&c.key),
             Command::Get(c) => LockSpec::Read(&c.key),
+            Command::Del(_) => LockSpec::None,
+            Command::Ttl(c) => LockSpec::Read(&c.key),
+            Command::IncrBy(c) => LockSpec::Write(&c.key),
             Command::LPush(c) => LockSpec::Write(&c.key),
             Command::LPop(c) => LockSpec::Write(&c.key),
             Command::BLPop(c) => LockSpec::Write(&c.key),

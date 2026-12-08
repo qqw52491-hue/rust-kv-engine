@@ -5,6 +5,7 @@ use bytes::Bytes;
 use crate::error::{Command, Frame, KvError};
 mod common;
 mod hash;
+mod keyspace;
 pub mod json;
 mod list;
 pub mod string;

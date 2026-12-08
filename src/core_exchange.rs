@@ -1,5 +1,6 @@
 use crate::domain::MGetCommand;
 use crate::domain::MSetCommand;
+use crate::domain::command::{DelCommand, IncrByCommand, TtlCommand};
 use crate::error::KvError::ProtocolError;
 use crate::error::{
     BLPopCommand, Command, EvalCommand, Frame, GetCommand, HDelCommand, HGetCommand, HSetCommand,
@@ -43,6 +44,9 @@ impl TryFrom<Frame> for Command {
                         }
                         SetCommand::parse(iter, command_name)
                     }
+                    "DEL" => DelCommand::parse(iter, command_name),
+                    "TTL" => TtlCommand::parse(iter, command_name),
+                    "INCR" | "INCRBY" => IncrByCommand::parse(iter, command_name),
                     "MSET" => {
                         if length < 3 || length % 2 == 0 {
                             return Err(ProtocolError("MSET 命令参数错误".into()));

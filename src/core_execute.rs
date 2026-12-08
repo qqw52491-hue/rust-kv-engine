@@ -40,6 +40,9 @@ impl Executor for Command {
             [
                 Get,
                 Set,
+                Del,
+                Ttl,
+                IncrBy,
                 Ping,
                 Unimplement,
                 EvalCommand,

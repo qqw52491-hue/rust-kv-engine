@@ -98,6 +98,8 @@ SERVER_ADDR=127.0.0.1:6381 METRICS_ADDR=127.0.0.1:9092 REPLICA_OF=127.0.0.1:6380
 ### 1. 字符串 (String)
 * `SET` / `GET`
 * `MSET` / `MGET` (批量操作)
+* `INCR` / `INCRBY`。按 64 位有符号整数计数，计数后保留原过期时间。
+* `DEL` / `TTL` 适用于所有键类型。`DEL` 可删除多个键，`TTL` 返回剩余秒数，`-1` 表示永久键，`-2` 表示键不存在或已过期。
 
 ### 2. 列表 (List)
 * `LPUSH` / `LPOP`

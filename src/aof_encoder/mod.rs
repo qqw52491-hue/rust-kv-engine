@@ -6,6 +6,7 @@ use crate::error::Command;
 
 mod hash;
 mod json;
+mod keyspace;
 mod list;
 mod string;
 mod zset;
@@ -30,6 +31,8 @@ impl Command {
     pub async fn encode_aof_command<'a>(&self, ctx: AofContent<'a>) -> Result<(), String> {
         match self {
             Command::Set(set_command) => set_command.encode_aof(ctx).await,
+            Command::Del(command) => command.encode_aof(ctx).await,
+            Command::IncrBy(_) => Err("计数写入必须编码为生效的 SET".into()),
             Command::LPush(lpush_command) => lpush_command.encode_aof(ctx).await,
             Command::LPop(lpop_command) => lpop_command.encode_aof(ctx).await,
             Command::BLPop(_) => Ok(()),
@@ -47,6 +50,7 @@ impl Command {
             | Command::Ping(_)
             | Command::Unimplement(_)
             | Command::MGet(_)
+            | Command::Ttl(_)
             | Command::EvalCommand(_) => Ok(()),
             Command::Multi(c) => c.encode_aof(ctx).await,
             Command::Exec(c) => c.encode_aof(ctx).await,
@@ -66,6 +70,7 @@ impl Command {
                         Command::HSet(c) => c.encode_aof(dummy_ctx).await,
                         Command::HDel(c) => c.encode_aof(dummy_ctx).await,
                         Command::MSet(c) => c.encode_aof(dummy_ctx).await,
+                        Command::Del(c) => c.encode_aof(dummy_ctx).await,
                         Command::JsonSet(c) => c.encode_aof(dummy_ctx).await,
                         Command::ZAdd(c) => c.encode_aof(dummy_ctx).await,
                         Command::ZRem(c) => c.encode_aof(dummy_ctx).await,

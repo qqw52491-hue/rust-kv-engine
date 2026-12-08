@@ -299,6 +299,119 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn increment_logs_the_result_and_preserves_the_expiry() {
+        let (connection, mut rx) = test_connection();
+        let db = Db::new(&EvictionType::LRU);
+        let key = Arc::new("counter".to_string());
+
+        CONN_STATE
+            .scope(connection_state(), async {
+                execute_command_normal(
+                    command(&["SET", "counter", "7", "EX", "60"]),
+                    &db,
+                    &connection,
+                )
+                .await
+                .unwrap();
+                let deadline = db.store.lock_read(&key).await.select(&key).unwrap().expires_at;
+                rx.try_recv().unwrap();
+
+                assert_eq!(
+                    execute_command_normal(command(&["INCRBY", "counter", "-2"]), &db, &connection)
+                        .await
+                        .unwrap(),
+                    Frame::Integer(5)
+                );
+                let aof = rx.try_recv().unwrap();
+                let (frame, size) = parse_frame(&aof).unwrap().unwrap();
+                assert_eq!(size, aof.len());
+                let record = Command::try_from(frame).unwrap();
+                assert!(matches!(
+                    &record,
+                    Command::Set(set) if set.value == "5"
+                        && matches!(set.expiration, Some(Expiration::PXAT(at)) if Some(at) == deadline)
+                ));
+
+                let recovered = Db::new(&EvictionType::LRU);
+                execute_command(record, &recovered).await.unwrap();
+                assert_eq!(
+                    recovered.store.lock_read(&key).await.select(&key).unwrap().expires_at,
+                    deadline
+                );
+                assert_eq!(
+                    execute_command_normal(command(&["GET", "counter"]), &recovered, &connection)
+                        .await
+                        .unwrap(),
+                    Frame::Bulk(Bytes::from_static(b"5"))
+                );
+
+                let overflow = command(&["INCRBY", "counter", "9223372036854775807"]);
+                assert!(matches!(
+                    execute_command_normal(overflow, &db, &connection).await.unwrap(),
+                    Frame::Error(_)
+                ));
+                assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+                assert_eq!(
+                    execute_command_normal(command(&["GET", "counter"]), &db, &connection)
+                        .await
+                        .unwrap(),
+                    Frame::Bulk(Bytes::from_static(b"5"))
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn lua_counter_and_delete_replay_together() {
+        let (connection, mut rx) = test_connection();
+        let db = Db::new(&EvictionType::LRU);
+
+        CONN_STATE
+            .scope(connection_state(), async {
+                let recovered = Db::new(&EvictionType::LRU);
+                let initial = command(&["MSET", "counter", "7", "discard", "x"]);
+                execute_command(initial.clone(), &recovered).await.unwrap();
+                execute_command_normal(initial, &db, &connection).await.unwrap();
+                rx.try_recv().unwrap();
+                let script = "local value = redis.call('INCR', KEYS[1]); redis.call('DEL', KEYS[2]); return value";
+                let cmd = command(&["EVAL", script, "2", "counter", "discard"]);
+                assert_eq!(
+                    execute_command_normal(cmd, &db, &connection).await.unwrap(),
+                    Frame::Integer(8)
+                );
+
+                let aof = rx.try_recv().unwrap();
+                let expected = [
+                    command_frame(&["MULTI"]).serialize(),
+                    command_frame(&["SET", "counter", "8"]).serialize(),
+                    command_frame(&["DEL", "discard"]).serialize(),
+                    command_frame(&["EXEC"]).serialize(),
+                ]
+                .concat();
+                assert_eq!(aof, expected);
+
+                let mut remaining = aof.as_slice();
+                let mut replay = AofReplay::default();
+                while !remaining.is_empty() {
+                    let (frame, size) = parse_frame(remaining).unwrap().unwrap();
+                    if let Some(record) = replay.push(Command::try_from(frame).unwrap()).unwrap() {
+                        record.apply(&recovered).await.unwrap();
+                    }
+                    remaining = &remaining[size..];
+                }
+                for store in [&db, &recovered] {
+                    assert_eq!(
+                        execute_command(command(&["MGET", "counter", "discard"]), store)
+                            .await
+                            .unwrap(),
+                        Frame::Array(vec![Frame::Bulk(Bytes::from_static(b"8")), Frame::Null])
+                    );
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test]
     async fn set_does_not_enqueue_prepared_records_for_failed_conditions() {
         let (connection, mut rx) = test_connection();
         let db = Db::new(&EvictionType::LRU);

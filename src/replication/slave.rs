@@ -45,6 +45,7 @@ impl Replica {
             }
             Command::Get(_)
             | Command::MGet(_)
+            | Command::Ttl(_)
             | Command::HGet(_)
             | Command::JsonGet(_)
             | Command::ZScore(_)
